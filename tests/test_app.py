@@ -358,6 +358,57 @@ def test_repeat_days_can_be_words(rig, days, count):
     assert len(rig.store.load().series[1].days) == count
 
 
+DRAW = {"title": "draw", "start_time": "19:20", "priority": "low", "demand": "low"}
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        # One object, as asked
+        [{**DRAW, "date": "2026-12-29", "repeat_days": ["tue", "wed", "thu"]}],
+        # One object per day
+        [{**DRAW, "date": f"2026-12-{day}"} for day in (29, 30, 31)],
+        # One per day, each repeating on the wrong days: what really happened
+        [{**DRAW, "date": f"2026-12-{day}", "repeat_days": ["wed", "thu"]} for day in (29, 30, 31)],
+    ],
+)
+def test_the_next_three_days_is_one_routine(rig, items):
+    if "repeat_days" in items[0]:
+        items = [{**item, "repeat_until": "2026-12-31"} for item in items]
+    out = rig.say("draw everyday at 7:20 pm for the next 3 days, not today", items, ["20 mintues"])
+    assert len(rig.asker.asked) == 1
+    assert "On Tue 29 Dec, Wed 30 Dec, Thu 31 Dec." in out
+    state = rig.store.load()
+    assert [f"{b.start:%d %H:%M} {b.minutes}" for b in state.blocks] == [
+        "29 19:20 20",
+        "30 19:20 20",
+        "31 19:20 20",
+    ]
+    assert len(state.series) == 1
+
+
+def test_weekly_days_listed_apart_are_one_routine(rig):
+    gym = {**READ, "title": "gym", "start_time": "18:00"}
+    out = rig.say("gym", [{**gym, "repeat_days": [day]} for day in ("mon", "fri")])
+    assert "On every Mon, Fri." in out
+    assert len(rig.store.load().series) == 1
+
+
+def test_the_same_thing_at_different_times_stays_apart(rig):
+    walk = {"title": "walk", "duration_minutes": 20, "date": "2026-12-29"}
+    rig.say("walk", [{**walk, "start_time": "09:00"}, {**walk, "start_time": "18:00"}])
+    state = rig.store.load()
+    assert len(state.tasks) == 2 and not state.series
+
+
+def test_adding_the_same_routine_again_is_refused(rig):
+    gym = {**READ, "title": "gym", "start_time": "18:00", "repeat_days": ["mon"]}
+    rig.say("gym on mondays", [gym])
+    out = rig.say("gym every monday", [gym])
+    assert "Gym is already then" in out
+    assert len(rig.store.load().series) == 1
+
+
 def test_ollama_being_off_is_explained_and_the_sentence_kept(rig):
     rig.clef = None
     out = rig.say("read", [READ])
@@ -399,6 +450,7 @@ def test_long_calendars_fit_in_one_question(rig):
     [
         ("2h", 120), ("1h30", 90), ("1.5 hours", 90), ("45 min", 45), ("90", 90),
         ("1 hour and 15 minutes", 75), ("1:15", 75), ("half an hour", 30),
+        ("20 mintues", 20), ("2 horus", 120), ("1 month", None),
         ("soon", None), ("", None), ("0", None), ("h", None),
     ],
 )  # fmt: skip

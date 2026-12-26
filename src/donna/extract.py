@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 
 import httpx
@@ -32,7 +32,7 @@ Return {{"items": [...]}} with one object per separate task, event or reminder. 
 exactly these keys, with null for anything the sentence does not say:
 
 "title": short name in the person's words, without times, dates, durations or "remind me to"
-"date": "YYYY-MM-DD", the day it happens
+"date": "YYYY-MM-DD", the day it happens, or the first day of something that repeats
 "start_time": "HH:MM", an exact start, such as "at 6"
 "after_time": "HH:MM", earliest start. "Morning" is after 06:00 and before 12:00, "afternoon" is \
 12:00 to 17:00, "evening" is 17:00 to 22:00
@@ -55,6 +55,10 @@ Example, if today were Monday 2026-03-02 and the sentence were "read from 5pm fo
 "before_time": null, "duration_minutes": 45, "deadline_date": null, "deadline_time": null, \
 "repeat_days": null, "repeat_until": null, "priority": null, "demand": null, "unbreakable": null, \
 "done_fraction": null, "remaining_minutes": null, "extra_minutes": null}}]}}
+
+The same thing on several days is always one object. In that example, "for the next 3 days, not \
+today" would add "date": "2026-03-03", "repeat_days": ["tue", "wed", "thu"] and \
+"repeat_until": "2026-03-05".
 
 Use 24-hour times. If am or pm is not given, choose the one between 07:00 and 21:59.
 {task}
@@ -104,7 +108,7 @@ class Extractor:
         items = [i for i in self._extract(sentence, now, ADD_TASK) if i.title]
         if not items:
             raise Unreadable("I couldn't find a task in that. Try naming what you want to do.")
-        return items
+        return merge_repeats(items)
 
     def changes(self, sentence: str, now: datetime) -> Item:
         return self._extract(sentence, now, CHANGE_TASK)[0]
@@ -198,6 +202,37 @@ def parse_items(reply: str, today: date) -> list[Item]:
     if not items:
         raise ValueError("it has no items")
     return items
+
+
+def merge_repeats(items: list[Item]) -> list[Item]:
+    """Join items that are the same thing on different days, which models sometimes list apart."""
+    groups: dict[tuple, list[Item]] = {}
+    for item in items:
+        same = (item.title.casefold(), item.start_time, item.after_time, item.before_time)
+        groups.setdefault((*same, item.duration_minutes, item.deadline_date), []).append(item)
+    merged = []
+    for group in groups.values():
+        joined = _join(group) if len(group) > 1 else None
+        merged += [joined] if joined else group
+    return merged
+
+
+def _join(group: list[Item]) -> Item | None:
+    """One item covering every day in the group, or None if a weekly pattern can't express it."""
+    dates = {item.date for item in group if item.date}
+    ends = [item.repeat_until for item in group]
+    days = {day for item in group for day in item.repeat_days or []}
+    first = min(dates, default=None)
+    if all(item.repeat_days for item in group) and not all(ends):
+        last = None  # "every Monday" and "every Friday"
+    elif dates:
+        last = max([*dates, *(end for end in ends if end)])
+        if last - first > timedelta(days=6):
+            return None
+        days |= {day.weekday() for day in dates}
+    else:
+        return None
+    return replace(group[0], date=first, repeat_days=sorted(days), repeat_until=last)
 
 
 def _find_items(reply: str) -> list[dict]:
@@ -331,8 +366,8 @@ _READERS = {
 _OPTIONAL = {"priority", "demand", "unbreakable"}
 
 _DURATION = re.compile(
-    r"^(?:(?P<h>\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours))?\s*(?:and\s*)?"
-    r"(?:(?P<m>\d+)\s*(?:m|min|mins|minute|minutes)?)?$"
+    r"^(?:(?P<h>\d+(?:\.\d+)?)\s*h[a-z]*)?\s*(?:and\s*)?"
+    r"(?:(?P<m>\d+)\s*(?:m(?!o)[a-z]*)?)?$"
 )
 _WORDS = {
     "half an hour": 30,

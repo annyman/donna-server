@@ -181,6 +181,9 @@ class Calendar:
         new = [t for t in self.state.tasks.values() if t.series_id == series.id]
         if not new:
             raise Problem("That repeat has no days left to happen on.")
+        placed = [t for t in new if t.status == "active"]
+        if not placed:
+            raise Problem(" ".join(notes[:3]))
         if notes:
             for note in notes[:5]:
                 self._say(note)
@@ -189,8 +192,7 @@ class Calendar:
             question = f"{series.title} doesn't fit on {len(notes)} of the next {len(new)} days."
             if self.asker.choose(question, ["Add it on the other days", "Don't add it"]) != 0:
                 return None
-        placed = [t for t in new if t.status == "active"]
-        return self._outcome((placed or new)[0].id)
+        return self._outcome(placed[0].id)
 
     def _say(self, text: str) -> None:
         say: Callable | None = getattr(self.asker, "say", None)

@@ -267,12 +267,29 @@ class Donna:
                 before=item.before_time,
                 **values,
             )
-            self._finish("Added repeating", calendar.add_series(series), sentence)
+            outcome = calendar.add_series(series)
+            if self._finish("Added repeating", outcome, sentence):
+                self.console.print(f"  On {self._days(outcome.state, series)}.")
             return
         task = Task(0, deadline=self._deadline(item), **values)
         self._set_time(task, item, typed_at)
         urgent = bool(traits.urgent.value) and not task.fixed_start
         self._finish("Added", calendar.add(task, urgent=urgent), sentence)
+
+    def _days(self, state: State, series: Series) -> str:
+        """The days a repeat really landed on, so a misread sentence is easy to spot."""
+        if series.until:
+            days = [
+                t.occurrence
+                for t in state.tasks.values()
+                if t.series_id == series.id and t.status == "active"
+            ]
+            if len(days) <= 7:
+                return ", ".join(f"{day:%a %-d %b}" for day in sorted(days))
+        end = f" until {series.until:%a %-d %b}" if series.until else ""
+        if len(series.days) == 7:
+            return f"every day{end}"
+        return "every " + ", ".join(WEEKDAYS[day][:3].capitalize() for day in series.days) + end
 
     def _ask_duration(self, title: str) -> int | None:
         question = f"How long will {title} take?"
