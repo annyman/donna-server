@@ -37,11 +37,17 @@ VIEWS = {
 }
 ALL_TODAY = "all_today"
 NONE = "none"
-MAX_OPTIONS = 26
+# clef-flash reads a whole request at once, and Ollama may give it only 512 tokens for that.
+# So each question goes in its own request, and lists of entries stay short.
+MAX_ENTRIES = 8
 
 
 class ClefError(Exception):
     """clef-flash couldn't be reached or gave an unusable answer."""
+
+
+class TooLong(Exception):
+    """The sentence doesn't fit in clef-flash's input, so trying again won't help."""
 
 
 @dataclass
@@ -181,6 +187,12 @@ class Clef:
         return Guess(None if guess.value == NONE else guess.value, guess.confidence)
 
     def _ask(self, state: dict, questions: dict) -> dict:
+        answers = {}
+        for name, question in questions.items():
+            answers.update(self._send(state, {name: question}))
+        return answers
+
+    def _send(self, state: dict, questions: dict) -> dict:
         url = f"{self.credentials.ollama_url}/v1/systemone"
         model = self.credentials.clef_model
         try:
@@ -196,6 +208,8 @@ class Clef:
                 f"Ollama doesn't have {model}, or is older than 0.35."
                 f" Update Ollama, then run: ollama pull {model}"
             )
+        if "too large to process" in reply.text:
+            raise TooLong("That's too long for clef-flash to read. Try saying it in fewer words.")
         try:
             reply.raise_for_status()
             return reply.json()["answers"]

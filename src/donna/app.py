@@ -6,13 +6,14 @@ import copy
 import re
 from datetime import date, datetime, time, timedelta
 from difflib import SequenceMatcher
+from textwrap import shorten
 
 from rich.console import Console
 from rich.markup import escape
 
 from .calendar import Calendar, Change, Outcome, Problem, moves_between, recent, refresh, upcoming
 from .config import Settings
-from .decide import ALL_TODAY, MAX_OPTIONS, Clef, ClefError, Guess, Traits
+from .decide import ALL_TODAY, MAX_ENTRIES, Clef, ClefError, Guess, TooLong, Traits
 from .extract import CloudError, Extractor, Item, Unreadable, parse_duration
 from .model import Series, State, Task, day_end
 from .store import Store
@@ -71,7 +72,7 @@ class Donna:
         """Returns (it worked, it should be saved for later)."""
         try:
             self._handle(sentence, typed_at)
-        except (Problem, Unreadable) as problem:
+        except (Problem, Unreadable, TooLong) as problem:
             self.console.print(escape(str(problem)))
             return False, False
         except (CloudError, ClefError) as problem:
@@ -309,8 +310,9 @@ class Donna:
             return sum(scores) / len(scores) if scores else 0
 
         ranked = sorted(enumerate(tasks), key=lambda pair: (-likeness(pair[1]), pair[0]))
-        room = MAX_OPTIONS - (2 if all_today else 1)
-        shortlist = {f"entry_{task.id}": self._describe(task, state) for _, task in ranked[:room]}
+        shortlist = {
+            f"entry_{task.id}": self._describe(task, state) for _, task in ranked[:MAX_ENTRIES]
+        }
         guess = self.clef.which(sentence, shortlist, allow_all_today=all_today)
         if guess.value is None:
             raise Problem("I couldn't find that on the calendar. Try using its exact name.")
@@ -321,13 +323,14 @@ class Donna:
         return state.tasks[int(guess.value.removeprefix("entry_"))]
 
     def _describe(self, task: Task, state: State) -> str:
+        title = shorten(task.title, 40, placeholder="...")
         blocks = state.blocks_of(task.id)
         start = blocks[-1].start if blocks else task.fixed_start
         if not start:
-            return f"{task.title}, no slot"
+            return f"{title}, no slot"
         days = (start.date() - self.now.date()).days
         near = {-1: ", yesterday", 0: ", today", 1: ", tomorrow"}.get(days, "")
-        return f"{task.title}, {start:%A %d %B %H:%M}{near}"
+        return f"{title}, {start:%a %-d %b %H:%M}{near}"
 
     def _change(self, sentence: str, typed_at: datetime, whole_series: bool) -> None:
         calendar = self._calendar()

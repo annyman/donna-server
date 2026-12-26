@@ -17,6 +17,9 @@ from donna.store import Store
 
 CREDENTIALS = Credentials("key", "https://cloud.test/v1", "small", "http://ollama.test", "clef")
 
+# From a real failure: a request of 1587 characters came to 755 tokens.
+CHARS_PER_TOKEN = 2.1
+
 
 class Rig:
     def __init__(self):
@@ -41,9 +44,12 @@ class Rig:
 
     def _ollama(self, request):
         body = json.loads(request.content)
-        self.clef_requests.append(body)
+        self.clef_requests.append(len(request.content))
         if self.clef is None:
             raise httpx.ConnectError("off")
+        if len(request.content) / CHARS_PER_TOKEN > 512:
+            message = "input (755 tokens) is too large to process. increase the physical batch size"
+            return httpx.Response(500, json={"error": {"code": 500, "message": message}})
         answers = {}
         for name, question in body["questions"].items():
             value = self.clef.get(name)
@@ -267,6 +273,21 @@ def test_ollama_being_off_is_explained_and_the_sentence_kept(rig):
     out = rig.say("read", [READ])
     assert "Is it running?" in out
     assert len(rig.store.inbox()) == 1
+
+
+def test_a_very_long_sentence_is_refused_not_saved(rig):
+    out = rig.say("read " * 500, [READ])
+    assert "too long for clef-flash" in out
+    assert rig.store.inbox() == []
+
+
+def test_a_crowded_calendar_still_fits_what_clef_can_read(rig):
+    for n in range(15):
+        title = f"revise chapter {n} of the organic chemistry textbook and write up every note"
+        rig.say(title, [{"title": title, "duration_minutes": 5}])
+    out = rig.say("cancel chapter 7", intent="cancel", entry="Revise chapter 7 ")
+    assert "Cancelled Revise chapter 7 " in out
+    assert max(rig.clef_requests) / CHARS_PER_TOKEN < 450  # leaves room for a longer sentence
 
 
 def test_the_calendar_never_goes_to_the_cloud(rig):
