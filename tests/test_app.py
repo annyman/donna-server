@@ -1,0 +1,295 @@
+"""Whole sentences through the app, with stand-ins for the two models' HTTP replies."""
+
+import io
+import json
+from datetime import timedelta
+
+import httpx
+import pytest
+from conftest import MONDAY, FakeAsker
+from rich.console import Console
+
+from donna.app import Donna
+from donna.config import Credentials, Settings
+from donna.decide import Clef
+from donna.extract import Extractor, parse_duration
+from donna.store import Store
+
+CREDENTIALS = Credentials("key", "https://cloud.test/v1", "small", "http://ollama.test", "clef")
+
+
+class Rig:
+    def __init__(self):
+        self.now = MONDAY
+        self.clef = {}  # question name -> answer; unset questions get a safe default
+        self.items = [{}]
+        self.cloud_status = 200
+        self.cloud_requests = []
+        self.clef_requests = []
+        self.asker = FakeAsker()
+        self.store = Store(":memory:")
+        self.output = io.StringIO()
+        self.donna = Donna(
+            self.store,
+            Settings(),
+            Clef(CREDENTIALS, httpx.Client(transport=httpx.MockTransport(self._ollama))),
+            Extractor(CREDENTIALS, httpx.Client(transport=httpx.MockTransport(self._cloud))),
+            Console(file=self.output, width=120, highlight=False),
+            self.asker,
+            clock=lambda: self.now,
+        )
+
+    def _ollama(self, request):
+        body = json.loads(request.content)
+        self.clef_requests.append(body)
+        if self.clef is None:
+            raise httpx.ConnectError("off")
+        answers = {}
+        for name, question in body["questions"].items():
+            value = self.clef.get(name)
+            confidence = 0.95
+            if isinstance(value, tuple):
+                value, confidence = value
+            if question["type"] == "choice":
+                options = list(question["criteria"])
+                assert 2 <= len(options) <= 26
+                if name == "entry" and value and value not in options:
+                    value = next(k for k, v in question["criteria"].items() if v.startswith(value))
+                value = value or options[0]
+                answers[name] = {
+                    "type": "choice",
+                    "choice": value,
+                    "probabilities": {value: confidence},
+                    "confidence": confidence,
+                }
+            elif question["type"] == "noul":
+                yes = confidence if value else 1 - confidence
+                answers[name] = {"type": "noul", "noul": yes}
+            else:
+                assert isinstance(question["criteria"], list)
+                score = 1 if value is None else value
+                answers[name] = {"type": "score", "score": score, "confidence": confidence}
+        return httpx.Response(200, json={"model": "clef", "answers": answers})
+
+    def _cloud(self, request):
+        if self.cloud_status is None:
+            raise httpx.ConnectError("offline")
+        body = json.loads(request.content)
+        self.cloud_requests.append(body)
+        content = self.items if isinstance(self.items, str) else json.dumps({"items": self.items})
+        return httpx.Response(
+            self.cloud_status, json={"choices": [{"message": {"content": content}}]}
+        )
+
+    def say(self, sentence, items=None, answers=(), **clef):
+        if self.clef is not None:
+            self.clef = {"intent": "add", "splittable": True, **clef}
+        if items is not None:
+            self.items = items
+        self.asker.answers = list(answers)
+        self.output.truncate(0)
+        self.output.seek(0)
+        self.ok = self.donna.run(sentence)
+        return self.output.getvalue()
+
+
+@pytest.fixture
+def rig():
+    return Rig()
+
+
+READ = {"title": "read", "duration_minutes": 60}
+
+
+def test_adding_a_task(rig):
+    out = rig.say("read for an hour", [READ])
+    assert "Added Read: Today, Mon 28 Dec, 09:00-10:00." in out
+    assert "medium priority, medium demand" in out
+
+
+def test_viewing_and_undo_work_with_no_models_at_all(rig):
+    rig.say("read", [READ])
+    rig.clef = rig.cloud_status = None
+    assert "Read" in rig.say("what's today?")
+    assert "Undid: read" in rig.say("Undo!")
+    assert "Read" not in rig.say("")
+
+
+def test_other_ways_of_asking_to_see_the_calendar_need_no_cloud(rig):
+    rig.cloud_status = None
+    out = rig.say("so how is wednesday looking", intent="view", view="wednesday")
+    assert "Wednesday 30 Dec" in out
+
+
+def test_a_missing_duration_is_asked_for(rig):
+    out = rig.say("read", [{"title": "read"}], answers=["1h30"])
+    assert "09:00-10:30" in out
+
+
+def test_no_duration_means_no_task(rig):
+    out = rig.say("read", [{"title": "read"}])
+    assert "not added" in out
+    assert rig.store.load().tasks == {}
+
+
+def test_a_reminder_without_a_time_asks_when(rig):
+    rig.say("remind me to call mum", [{"title": "call mum"}], reminder=True)
+    assert "When should I remind you about Call mum?" in rig.asker.asked[0][0]
+    assert rig.store.load().tasks == {}
+
+
+def test_a_reminder_shows_on_the_day(rig):
+    item = {"title": "call mum", "date": "2026-12-28", "start_time": "11:00"}
+    rig.say("remind me to call mum at 11", [item], reminder=True)
+    assert "Reminder: Call mum" in rig.say("today")
+
+
+def test_unsure_guesses_are_marked_and_can_be_corrected(rig):
+    out = rig.say("read", [READ], demand=(2, 0.4))
+    assert "high demand?" in out
+    out = rig.say("reading is easy", [{"demand": "low"}], intent="change", entry="Read")
+    assert "low demand" in out
+    assert "?" not in out
+
+
+def test_a_stated_priority_beats_the_guess(rig):
+    out = rig.say("read, high priority", [{**READ, "priority": "high"}], priority=(0, 0.3))
+    assert "high priority" in out
+    assert "?" not in out
+
+
+def test_a_time_that_has_passed_today_means_tomorrow(rig):
+    out = rig.say("run at 8", [{**READ, "title": "run", "start_time": "08:00"}])
+    assert "Tomorrow, Tue 29 Dec, 08:00-09:00" in out
+
+
+def test_by_friday_means_the_end_of_fridays_hours(rig):
+    rig.say("essay by friday", [{**READ, "deadline_date": "2027-01-01"}])
+    assert rig.store.load().tasks[1].deadline == MONDAY + timedelta(days=4, hours=12)
+
+
+def test_several_tasks_in_one_sentence(rig):
+    rig.say("read and write", [READ, {"title": "write", "duration_minutes": 30}])
+    assert [t.title for t in rig.store.load().tasks.values()] == ["Read", "Write"]
+
+
+def test_missing_a_repeat_skips_it(rig):
+    gym = {**READ, "title": "gym", "start_time": "18:00", "repeat_days": ["mon", "wed", "fri"]}
+    rig.say("gym mon wed fri at 6", [gym])
+    rig.now = MONDAY + timedelta(days=1)
+    out = rig.say("I didn't go to the gym", intent="missed", entry="Gym")
+    assert "Skipped Gym" in out
+    assert "Gym" not in rig.say("today")
+
+
+def test_missing_everything_today_is_one_undoable_change(rig):
+    rig.say("read", [READ])
+    rig.say("write", [{"title": "write", "duration_minutes": 60}])
+    rig.now += timedelta(hours=3)
+    out = rig.say("I did nothing today", intent="missed", entry="all_today")
+    assert "Moved Read to Today, Mon 28 Dec, 12:00-13:00" in out
+    assert "Moved Write" in out
+    rig.say("undo")
+    assert all(b.start.hour < 12 for b in rig.store.load().blocks)
+
+
+def test_missing_something_that_has_not_started_is_explained(rig):
+    rig.say("run at 6", [{**READ, "title": "run", "start_time": "18:00"}])
+    assert "Run hasn't started yet" in rig.say("missed my run", intent="missed", entry="Run")
+
+
+def test_half_done(rig):
+    rig.say("read", [{**READ, "duration_minutes": 120}])
+    rig.now += timedelta(hours=3)
+    out = rig.say(
+        "half done", [{"done_fraction": 0.5}], intent="missed", partly_done=True, entry="Read"
+    )
+    assert "12:00-13:00" in out
+
+
+def test_stopping_a_routine(rig):
+    rig.say("gym daily", [{**READ, "title": "gym", "repeat_days": ["mon", "tue"]}])
+    out = rig.say("stop gym", intent="cancel", entry="Gym", whole_series=True)
+    assert "Stopped every Gym" in out
+    assert "Gym" not in rig.say("week")
+
+
+def test_a_clash_answered_with_nothing_changes_nothing(rig):
+    rig.say("class", [{**READ, "title": "class", "start_time": "15:00"}])
+    dentist = {**READ, "title": "dentist", "start_time": "15:30"}
+    out = rig.say("dentist", [dentist])
+    assert "Nothing was changed." in out
+    assert len(rig.store.load().tasks) == 1
+
+
+# When a model is out of reach
+
+
+def test_offline_sentences_are_saved_and_done_later(rig):
+    rig.cloud_status = None
+    out = rig.say("read tomorrow", [{**READ, "date": "2026-12-29"}])
+    assert "saved your sentence" in out
+    assert not rig.ok
+
+    rig.cloud_status = 200
+    rig.now += timedelta(days=0, hours=5)
+    out = rig.say("today")
+    assert "Added Read: Tomorrow" in out
+    assert rig.store.inbox() == []
+    prompt = rig.cloud_requests[-1]["messages"][0]["content"]
+    assert "Now: Monday 2026-12-28 09:00" in prompt  # read as of when it was typed
+
+
+def test_saved_sentences_wait_until_things_work(rig):
+    rig.cloud_status = None
+    rig.say("read", [READ])
+    assert "1 saved sentence still waiting" in rig.say("today")
+    assert len(rig.store.inbox()) == 1
+
+
+@pytest.mark.parametrize(
+    "status, words", [(401, "rejected your key"), (402, "credits"), (500, "500")]
+)
+def test_cloud_errors_are_explained(rig, status, words):
+    rig.cloud_status = status
+    assert words in rig.say("read", [READ])
+
+
+def test_a_bad_answer_is_retried_then_reported(rig):
+    out = rig.say("read", "not json")
+    assert len(rig.cloud_requests) == 2
+    assert "Try wording that differently" in out
+    assert rig.store.inbox() == []
+
+
+def test_ollama_being_off_is_explained_and_the_sentence_kept(rig):
+    rig.clef = None
+    out = rig.say("read", [READ])
+    assert "Is it running?" in out
+    assert len(rig.store.inbox()) == 1
+
+
+def test_the_calendar_never_goes_to_the_cloud(rig):
+    rig.say("secret plan", [{**READ, "title": "secret plan"}])
+    rig.say("read", [READ])
+    rig.say("move it to 6", [{"start_time": "18:00"}], intent="change", entry="Read")
+    assert "secret" not in json.dumps(rig.cloud_requests[1:]).lower()
+
+
+def test_long_calendars_fit_in_one_question(rig):
+    for n in range(30):
+        rig.say(f"task {n}", [{"title": f"chore {n}", "duration_minutes": 5}])
+    out = rig.say("cancel chore 29", intent="cancel", entry="Chore 29")
+    assert "Cancelled Chore 29" in out
+
+
+@pytest.mark.parametrize(
+    "text, minutes",
+    [
+        ("2h", 120), ("1h30", 90), ("1.5 hours", 90), ("45 min", 45), ("90", 90),
+        ("1 hour and 15 minutes", 75), ("1:15", 75), ("half an hour", 30),
+        ("soon", None), ("", None), ("0", None), ("h", None),
+    ],
+)  # fmt: skip
+def test_durations(text, minutes):
+    assert parse_duration(text) == minutes

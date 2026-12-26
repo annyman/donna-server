@@ -1,0 +1,42 @@
+from datetime import date, time
+
+import pytest
+
+from donna.config import ConfigError, load_settings
+
+
+def write(tmp_path, text):
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    return path
+
+
+def test_defaults_without_a_file(tmp_path):
+    settings = load_settings(tmp_path / "missing.toml")
+    assert settings.slack_percent == 30
+    assert settings.hours[0] == [(time(9), time(21))]
+
+
+def test_the_example_file_is_valid():
+    from pathlib import Path
+
+    settings = load_settings(Path(__file__).parents[1] / "config.example.toml")
+    assert settings.hours[6] == []
+    assert len(settings.windows(date(2026, 12, 26))) == 2
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("slack_percent = 200", "slack_percent"),
+        ("slak = 1", "unknown setting"),
+        ('[hours]\nmon = [["21:00", "09:00"]]', "not before"),
+        ('[hours]\nmon = [["9", "x"]]', "hours.mon"),
+        ('[hours]\nmon = [["09:00", "12:00"], ["11:00", "13:00"]]', "overlapping"),
+        ("[hours]\nmonday = []", "unknown day"),
+        ("oops", "config.toml"),
+    ],
+)
+def test_mistakes_are_explained(tmp_path, text, message):
+    with pytest.raises(ConfigError, match=message):
+        load_settings(write(tmp_path, text))
