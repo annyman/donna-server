@@ -47,7 +47,7 @@ before 12:00, "afternoon" is 12:00 to 17:00, "evening" is 17:00 to 22:00
 "priority": "low", "medium" or "high", only if they say how important it is
 "demand": "low", "medium" or "high", only if they say how hard or draining it is, or \
 what its load is
-"unbreakable": true if they say it must not be split or interrupted, false if they say it can be
+"unbreakable": true if they say it must be done in one go, false if they say it can be split
 "max_part_minutes": whole number, the longest they want to do at a time, such as "max 1h at a time"
 "done_fraction": 0 to 1, how much of it they say they did
 "remaining_minutes": whole number, how much time they say is left

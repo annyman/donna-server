@@ -230,3 +230,24 @@ def test_repeats_keep_coming_as_time_passes(world):
     world.now = world.at(30)
     refresh(world.state, world.now, world.settings)
     assert max(b.start for b in world.state.blocks) > world.at(50)
+
+
+def test_a_missed_fixed_event_is_not_moved(world):
+    world.add("Class", 60, fixed_start=world.at(0, 10))
+    world.now = world.at(0, 12)
+    world.asker.answers = ["Leave it"]
+    task = next(t for t in world.state.tasks.values() if t.title == "Class")
+    world.do("missed", task.id)
+    task = world.state.tasks[task.id]
+    assert task.status == "skipped"
+    assert not world.state.blocks_of(task.id, "planned")
+
+
+def test_a_missed_fixed_event_can_be_wanted_back(world):
+    world.add("Class", 60, fixed_start=world.at(0, 10))
+    world.now = world.at(0, 12)
+    world.asker.answers = ["Make it pre-emptive"]
+    task = next(t for t in world.state.tasks.values() if t.title == "Class")
+    world.do("missed", task.id)
+    assert world.state.tasks[task.id].fixed_start is None
+    assert world.state.blocks_of(task.id, "planned")

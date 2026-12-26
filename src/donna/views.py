@@ -251,8 +251,10 @@ def show_change(console: Console, verb: str, outcome: Outcome, now: datetime) ->
             console.print(f"{verb} {title}.")
         if task.status == "active" and task.kind == "task":
             facts = [f"Priority: {_level(task, 'priority')}", f"Load: {_level(task, 'demand')}"]
-            if "splittable" in task.guesses:
-                facts.append(f"Can be split: {'Yes' if task.splittable else 'No'} ?")
+            if task.fixed_start:
+                facts.append("Fixed")
+            else:
+                facts.append("Pre-emptive" if task.splittable else "Can move, but not split")
             console.print("  " + "   ".join(facts))
     for note in outcome.notes:
         console.print(f"  {escape(note)}")

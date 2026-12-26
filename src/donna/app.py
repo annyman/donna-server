@@ -352,7 +352,7 @@ class Donna:
             if item.max_part_minutes:
                 stated = True
             values["demand"] = settle("demand", item.demand, traits.demand)
-            values["splittable"] = settle("splittable", stated, traits.splittable)
+            values["splittable"] = stated is not False
             values["max_chunk"] = item.max_part_minutes
             values["duration"] = item.duration_minutes or self._ask_duration(item.title)
             if not values["duration"]:
@@ -689,9 +689,8 @@ class Donna:
             fraction = item.done_fraction or 0.0
             remaining = item.remaining_minutes or item.extra_minutes
         outcome = calendar.missed(found.id, fraction, remaining)
-        verb = "No problem. Skipped" if found.series_id else "No problem. Back in the plan:"
-        if outcome and outcome.task.status in ("done", "cancelled"):
-            verb = "Finished" if outcome.task.status == "done" else "Dropped"
+        verbs = {"done": "Finished", "cancelled": "Dropped", "skipped": "No problem. Skipped"}
+        verb = verbs.get(outcome.task.status if outcome else "", "No problem. Back in the plan:")
         self._finish(verb, outcome, sentence)
 
     def _missed_all(self, calendar: Calendar, tasks: list[Task], sentence: str) -> None:

@@ -252,7 +252,7 @@ def test_no_answer_leaves_everything_alone(world):
 def test_a_bumped_event_moves_later_the_same_day(world):
     world.add("Playing pool", fixed_start=world.at(0, 13), splittable=False)
     world.add("Read", 240)
-    world.asker.answers = ["Move Playing pool"]
+    world.asker.answers = ["Keep Meeting fixed"]
     world.add("Meeting", 30, fixed_start=world.at(0, 13, 30))
     assert world.times("Playing pool") == ["Mon 14:15-15:15"]
 
@@ -260,9 +260,18 @@ def test_a_bumped_event_moves_later_the_same_day(world):
 def test_a_bumped_event_moves_earlier_that_day_if_later_is_full(world):
     world.add("Work", 400, fixed_start=world.at(1, 14, 20))
     world.add("Playing pool", fixed_start=world.at(1, 13), splittable=False)
-    world.asker.answers = ["Move Playing pool"]
+    world.asker.answers = ["Keep Meeting fixed"]
     world.add("Meeting", 30, fixed_start=world.at(1, 13, 30))
     assert world.times("Playing pool") == ["Tue 09:00-10:00"]
+
+
+def test_a_new_event_can_be_the_one_that_gives_way(world):
+    world.add("Gym", 60, fixed_start=world.at(0, 13))
+    world.asker.answers = ["Keep Gym fixed"]
+    world.add("Modelling", 240, fixed_start=world.at(0, 11))
+    assert world.times("Gym") == ["Mon 13:00-14:00"]
+    assert world.times("Modelling")[0].startswith("Mon 11:00")
+    assert len(world.times("Modelling")) > 1
 
 
 def test_two_events_never_overlap(world):

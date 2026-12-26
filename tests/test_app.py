@@ -705,3 +705,26 @@ def test_a_reminder_after_a_time_comes_at_that_time(rig):
         reminder=True,
     )
     assert "5:00 PM" in out
+
+
+def test_a_fixed_task_only_moves_if_it_stops_being_fixed(rig):
+    gym = {"title": "gym", "duration_minutes": 60, "start_time": "13:00"}
+    assert "Fixed" in rig.say("gym at 1 pm for 1h", [gym])
+    modelling = {**MODELLING, "start_time": "11:00"}
+    out = rig.say("3d modelling practice at 11 for 4h", [modelling], answers=[0])
+    assert rig.asker.asked[-1][1] == [
+        "Keep Gym fixed, make 3d modelling practice pre-emptive",
+        "Keep 3d modelling practice fixed, make Gym pre-emptive",
+        "Cancel Gym that day",
+        "Don't add it",
+    ]
+    assert "Pre-emptive" in out
+    assert "1:00 PM - 2:00 PM" in out
+    assert "Moved Gym" not in out
+
+
+def test_only_the_user_can_make_a_task_unsplittable(rig):
+    film = {"title": "film", "duration_minutes": 150}
+    assert "Pre-emptive" in rig.say("film 2h30", [film], splittable=False)
+    out = rig.say("film 2h30 in one go", [{**film, "unbreakable": True}])
+    assert "Can move, but not split" in out

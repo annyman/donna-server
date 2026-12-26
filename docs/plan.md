@@ -3,6 +3,14 @@
 Donna works like a CPU scheduler where you are the CPU. Fixed events are reserved time. Tasks without
 a start time wait in a pool, and Donna arranges the pool through the day.
 
+## Two kinds of task
+
+- **Fixed:** you gave an exact start, such as "at 1". Donna never moves or splits it.
+- **Pre-emptive:** everything else, including "after 1". Donna can move and split it. If you say "in
+  one go", it can move but isn't split.
+- Only you can turn one into the other. If two fixed tasks clash, Donna asks which one becomes
+  pre-emptive, or which to drop.
+
 ## Adding
 
 - A task needs a duration and a reminder needs a time. Donna asks if they are missing, and adds
@@ -42,7 +50,7 @@ High, so nothing waits for ever.
   splittable task can do a part on each day. "After 1 pm" still holds on the next day.
 - If you named the day, or gave a deadline, Donna asks instead.
 - A routine without a time is skipped on a full day, so it never piles up.
-- An event that makes way for another moves later that day, else earlier that day, else to the next.
+- A fixed task you turn pre-emptive in a clash moves later that day, else earlier that day, else to the next.
 
 ## Changes during the day
 
@@ -56,7 +64,7 @@ High, so nothing waits for ever.
 - **Early or late:** the rest moves up or back.
 - **Running out of day:** work overflows, unless you say you can work later.
 - **Done** is assumed once the time has passed, unless you say otherwise.
-- **Missed** tasks go back in the pool. After three misses, Donna asks whether to shrink, split or
+- **Missed** tasks go back in the pool. A missed fixed task stays missed unless you want it back. After three misses, Donna asks whether to shrink, split or
   drop it. A missed repeat is skipped.
 - **Repeats:** daily and weekly, kept on the calendar four weeks ahead. Looking further ahead shows
   where they would go.

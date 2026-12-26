@@ -77,7 +77,6 @@ class Traits:
     reminder: Guess
     demand: Guess
     priority: Guess
-    splittable: Guess
     urgent: Guess
 
 
@@ -155,11 +154,6 @@ class Clef:
                         "High: serious consequences if it is not done",
                     ],
                 },
-                "splittable": _yes_no(
-                    "Can the item be done in separate sittings?",
-                    "No: it must happen in one go, such as a call, class, meal or exam",
-                    "Yes: it can be paused and continued later, such as studying or tidying",
-                ),
                 "urgent": _yes_no(
                     "Does the person need to start this immediately?",
                     "No, or they do not say so",
@@ -171,7 +165,6 @@ class Clef:
             reminder=_boolean(answers, "reminder"),
             demand=_level(answers, "demand"),
             priority=_level(answers, "priority"),
-            splittable=_boolean(answers, "splittable"),
             urgent=_boolean(answers, "urgent"),
         )
 

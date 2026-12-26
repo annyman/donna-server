@@ -16,7 +16,8 @@ donna "undo"
 
 On its own, `donna` shows today.
 
-Tasks without a time go into a pool, which Donna arranges around your fixed events. So you can wake
+A task "at 6" is **fixed**: Donna never moves or splits it. Every other task is **pre-emptive**: it
+goes into a pool that Donna moves and splits to fit around the fixed ones. So you can wake
 up, list everything, and get a timetable:
 
 ```

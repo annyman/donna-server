@@ -599,7 +599,10 @@ class Calendar:
     def missed(
         self, task_id: int, fraction: float = 0, remaining: int | None = None
     ) -> Outcome | None:
-        """The user didn't do it, or did only part. What's left goes back in the pool."""
+        """The user didn't do it, or did only part. What's left goes back in the pool.
+
+        A fixed event can't move, so what's left of it is dropped unless the user wants it back.
+        """
         task = self.state.tasks[task_id]
         started = [
             b for b in self.state.blocks_of(task_id) if b.start < self.now and b.state != "missed"
@@ -629,9 +632,20 @@ class Calendar:
         else:
             task.misses += 1
 
+        self._drop_planned(task_id)
+        if task.fixed_start:
+            question = (
+                f"{task.title} was fixed at {task.fixed_start:%-I:%M %p}, so I won't move it."
+            )
+            choices = ["Leave it", "Make it pre-emptive and find it another time"]
+            picked = self.asker.choose(question, choices)
+            if picked is None:
+                return None
+            if picked == 0:
+                task.status = "done" if last.credit or done_so_far else "skipped"
+                return self._replan(task_id)
         task.status, task.confirmed = "active", False
         task.fixed_start = task.not_before = task.not_after = task.wanted = None
-        self._drop_planned(task_id)
         if task.misses >= MISSES_BEFORE_ASKING and not self._rethink(task):
             return self.cancel(task_id)
         outcome = self._replan(task_id)
@@ -802,7 +816,7 @@ class Calendar:
                 break
             names = " and ".join(sorted({t.title for t in others}))
             question = f"{task.title} overlaps {names}."
-            if not self._choose(question, [*self._fixed_ways_out(others, names), never]):
+            if not self._choose(question, [*self._fixed_ways_out(task, others, names), never]):
                 return None
 
         # Something urgent, or not quite finished, pushes back even what was about to start.
@@ -870,17 +884,26 @@ class Calendar:
         state.tasks[task_id].status = "parked"
         state.blocks = [b for b in state.blocks if b.task_id != task_id or b.state != "planned"]
 
-    def _fixed_ways_out(self, others: list[Task], names: str) -> list[Option]:
+    def _free_to_move(self, state: State, task_id: int) -> None:
+        """Turn a fixed event into a pool task, near the time it had."""
+        task = state.tasks[task_id]
+        task.wanted, task.fixed_start = task.fixed_start, None
+        task.pool_since = max(task.wanted.date(), self.now.date())
+        state.blocks = [b for b in state.blocks if b.task_id != task_id]
+
+    def _fixed_ways_out(self, new: Task, others: list[Task], names: str) -> list[Option]:
+        """Fixed events never move, so one of them has to stop being fixed, or go."""
         options = []
+        if new.series_id is None and not self.state.blocks_of(new.id):
+            moved = _copy(self.state)
+            self._free_to_move(moved, new.id)
+            options.append(Option(f"Keep {names} fixed, make {new.title} pre-emptive", moved))
         started = any(b.start < self.now for t in others for b in self.state.blocks_of(t.id))
         if not started and all(t.series_id is None for t in others):
             moved = _copy(self.state)
             for other in others:
-                task = moved.tasks[other.id]
-                task.wanted, task.fixed_start = task.fixed_start, None
-                task.pool_since = max(task.wanted.date(), self.now.date())
-                moved.blocks = [b for b in moved.blocks if b.task_id != other.id]
-            options.append(Option(f"Move {names} to another time", moved))
+                self._free_to_move(moved, other.id)
+            options.append(Option(f"Keep {new.title} fixed, make {names} pre-emptive", moved))
         dropped = _copy(self.state)
         for other in others:
             dropped.tasks[other.id].status = "skipped" if other.series_id else "cancelled"

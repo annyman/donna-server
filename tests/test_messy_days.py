@@ -114,7 +114,27 @@ def random_task(world, rng):
 
 
 def act(world, rng, step):
-    """One thing that happens on a messy day."""
+    """One thing that happens on a messy day. Only being asked to can move a fixed task."""
+    fixed = {t.id: t.fixed_start for t in world.state.tasks.values() if t.fixed_start}
+    already = len(world.asker.asked)
+    changed = _act(world, rng, step)
+    offers = [
+        question
+        for question, options in world.asker.asked[already:]
+        if any("pre-emptive" in option for option in options or [])
+    ]
+    for task_id, start in fixed.items():
+        task = world.state.tasks.get(task_id)
+        if task is None or task_id == changed or task.kind != "task":
+            continue
+        if task.fixed_start is None and any(task.title in question for question in offers):
+            continue  # the user chose that
+        assert task.fixed_start == start, "a fixed task was moved"
+        planned = world.state.blocks_of(task_id, "planned")
+        assert all(b.start == start for b in planned), "a fixed task was moved or split"
+
+
+def _act(world, rng, step):
     active = [t for t in world.state.tasks.values() if t.status in ("active", "waiting")]
     tasks = [t for t in active if t.kind == "task"]
     started = [
@@ -158,7 +178,9 @@ def act(world, rng, step):
                 Change(max_part=60),
             ]
         )
-        world.do("change", rng.choice(tasks + [world.state.tasks[i] for i in started]).id, change)
+        task_id = rng.choice(tasks + [world.state.tasks[i] for i in started]).id
+        world.do("change", task_id, change)
+        return task_id
     elif roll < 0.97:
         world.do("work_until", day_start(world.now.date()) + timedelta(hours=rng.randint(17, 24)))
     else:
