@@ -24,6 +24,10 @@ INTENTS = {
     "done": "Report that something is finished",
     "view": "Ask what is on the calendar",
     "undo": "Take back the last change made to the calendar",
+    "pause": "Stop now for a meal, nap or break",
+    "back": "Back from a break",
+    "lost": "Lost time, did nothing for a while",
+    "hours": "How late they can work today",
 }
 VIEWS = {
     "today": "Today",

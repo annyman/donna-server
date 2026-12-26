@@ -29,6 +29,14 @@ Tell Donna what you want in your own words:
   donna "show me the week of 4 jan"
   donna "undo"
 
+When the day doesn't go to plan:
+
+  donna "having lunch now, 40 min"
+  donna "taking a break"             then later: donna "i'm back"
+  donna "i did nothing since 3"
+  donna "i only did drawing"
+  donna "i can work till 11 today"
+
 On its own, donna shows today.
 
 Add --dev to see what each model was asked and answered, and full errors:

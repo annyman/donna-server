@@ -5,22 +5,49 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from typing import Protocol
 
 from .config import Settings
-from .model import Block, Series, State, Task, day_end, day_start
-from .scheduler import FixedConflict, NoRoom, Option, Plan, limit_of
+from .model import (
+    LOW,
+    Block,
+    DayEnd,
+    Series,
+    State,
+    Task,
+    day_end,
+    day_start,
+    minutes_between,
+)
+from .scheduler import (
+    cut,
+    events,
+    in_pool,
+    lay_break,
+    limit_of,
+    rebuild,
+    under_way,
+)
 
 log = logging.getLogger(__name__)
 
 REPEAT_AHEAD = 28  # days of repeating tasks kept on the calendar
 MISSES_BEFORE_ASKING = 3
+OPEN_BREAK_AHEAD = timedelta(minutes=10)  # how far an open break reaches past now
 
 
 class Problem(Exception):
     """Something the user needs to hear. Nothing was changed."""
+
+
+@dataclass
+class Option:
+    """One way out of a clash. Without a state, it changes nothing."""
+
+    label: str
+    state: State | None
 
 
 class Asker(Protocol):
@@ -45,6 +72,7 @@ class Change:
     priority: int | None = None
     demand: int | None = None
     splittable: bool | None = None
+    max_part: int | None = None
     days: list[int] | None = None  # for a whole series
     until: date | None = None
 
@@ -58,6 +86,11 @@ class Moved:
     before: list[Block]
     after: list[Block]
 
+    @property
+    def changed_day(self) -> bool:
+        """Whether any of it went to another day, rather than another time that day."""
+        return {b.start.date() for b in self.before} != {b.start.date() for b in self.after}
+
 
 @dataclass
 class Outcome:
@@ -69,19 +102,105 @@ class Outcome:
 
 def refresh(state: State, now: datetime, settings: Settings) -> list[str]:
     """Bring the calendar up to date: past blocks count as done, and repeats are filled in."""
+    settings = settings.on(state)
+    away = _extend_open_break(state, now, settings)
     for block in state.blocks:
-        if block.state == "planned" and block.end <= now:
-            block.state, block.credit = "done", block.minutes
+        if block.state == "planned" and (block.end <= now or block.interrupted):
+            block.state, block.credit = "done", block.effort
+            state.tasks[block.task_id].resume = False
+    if current := under_way(state, now):
+        state.tasks[current.task_id].resume = False
     for task in state.tasks.values():
+        if task.pool_since is None and in_pool(task):
+            started = task.not_before.date() if task.not_before else now.date()
+            task.pool_since = max(started, now.date())
+        if task.status == "waiting" and task.series_id and task.not_after <= now:
+            task.status = "skipped"  # its day is over
         if task.status != "active":
             continue
         if task.kind == "reminder":
             if task.fixed_start <= now:
                 task.status = "done"
+        elif task.kind == "break":
+            if not task.open and task.fixed_start + timedelta(minutes=task.duration) <= now:
+                task.status = "done"
         elif state.remaining(task) <= 0:
-            task.status = "done"
+            task.status, task.urgent, task.resume = "done", False, False
     last = now.date() + timedelta(days=REPEAT_AHEAD)
-    return _fill_repeats(state, now.date(), last, now, settings)
+    notes, added = _fill_repeats(state, now.date(), last, now, settings)
+    if added or away:
+        # New repeats are far off, so everything before them can stay where it is.
+        first = min((t.occurrence for t in added), default=now.date())
+        before = _waiting(state)
+        rebuild(state, now, settings, keep_until=now if away else max(now, day_start(first)))
+        notes += _no_room(state, before)
+    return notes
+
+
+def _waiting(state: State) -> set[int]:
+    return {t.id for t in state.tasks.values() if t.status == "waiting"}
+
+
+def _no_room(state: State, before: set[int]) -> list[str]:
+    """A note for each routine that has just lost its place."""
+    tasks = [state.tasks[i] for i in sorted(_waiting(state) - before)]
+    return [f"No room for {t.title} on {t.occurrence:%a %-d %b}." for t in tasks if t.occurrence]
+
+
+def _extend_open_break(state: State, now: datetime, settings: Settings) -> bool:
+    """While the user is away, nothing gets done, so everything waits until they're back."""
+    task = open_break(state)
+    if task is None:
+        return False
+    began = task.fixed_start
+    end = now + OPEN_BREAK_AHEAD
+    if began.date() < now.date():  # they never said they were back
+        end = max(settings.end_of_hours(began.date()), began + timedelta(minutes=5))
+        task.open = False
+    known = began + timedelta(minutes=task.duration)
+    if end <= known and task.open:
+        return False
+    _unwind(state, began, min(end, now), now, settings)
+    task.duration = max(minutes_between(began, end), 1)
+    if not task.open and end <= now:
+        lay_break(state, task, now)
+    return True
+
+
+def open_break(state: State) -> Task | None:
+    return next((t for t in state.tasks.values() if t.open and t.status == "active"), None)
+
+
+def _unwind(
+    state: State, since: datetime, until: datetime, now: datetime, settings: Settings, keep=()
+) -> int:
+    """Take back pool work assumed done between two times. Returns the minutes taken back."""
+    lost = 0
+    for block in list(state.blocks):
+        task = state.tasks[block.task_id]
+        if task.kind != "task" or task.fixed_start or task.id in keep or block.state == "missed":
+            continue
+        if task.confirmed or block.start >= min(until, now) or block.end <= since:
+            continue
+        if task.status in ("cancelled", "skipped", "parked"):  # it only gives up the time
+            state.blocks.remove(block)
+            if block.start < since:
+                state.blocks.append(replace(block, end=since, credit=0, work=None))
+            continue
+        before = block.effort if block.state == "planned" else block.credit
+        done = 0
+        if block.start < since:
+            done = cut(state, block, since, settings)
+            task.resume = task.resume or block.effort > done > 0
+        else:
+            state.blocks.remove(block)
+            state.blocks.append(
+                replace(block, end=min(block.end, now), state="missed", credit=0, work=None)
+            )
+        lost += before - done
+        if before > done:
+            task.status = "active"
+    return lost
 
 
 def with_later_repeats(
@@ -94,16 +213,18 @@ def with_later_repeats(
     first = max(first, now.date() + timedelta(days=REPEAT_AHEAD + 1))
     if last < first:
         return state
-    state = _copy(state)
-    _fill_repeats(state, first, last, now, settings)
+    state, settings = _copy(state), settings.on(state)
+    if _fill_repeats(state, first, last, now, settings)[1]:
+        rebuild(state, now, settings, keep_until=day_start(first))
     return state
 
 
 def _fill_repeats(
     state: State, first: date, last: date, now: datetime, settings: Settings
-) -> list[str]:
+) -> tuple[list[str], list[Task]]:
+    """Add the repeats missing from these days. Those without a time still need a slot."""
     known = {(t.series_id, t.occurrence) for t in state.tasks.values() if t.series_id}
-    added = []
+    added, notes = [], []
     for series in state.series.values():
         if not series.active:
             continue
@@ -118,31 +239,36 @@ def _fill_repeats(
             if wanted and (task := _occurrence(state, series, day, now, settings)):
                 state.tasks[task.id] = task
                 added.append(task)
-
-    notes = []
-    added.sort(key=lambda t: (t.fixed_start is None, t.occurrence, t.id))
-    for task in added:
-        if task.kind == "reminder":
+    for task in sorted(added, key=lambda t: (t.occurrence, t.id)):
+        if task.kind != "task" or not task.fixed_start:
             continue
-        plan = Plan(_copy(state), now, settings)
-        try:
-            plan.place(task.id)
-        except FixedConflict as clash:
-            state.tasks[task.id].status = "skipped"
+        if others := _overlapping(state, task, now):
+            task.status = "skipped"
             notes.append(
-                f"Skipped {task.title} on {task.occurrence:%a %d %b}:"
-                f" {clash.others[0].title} is already then."
-            )
-        except NoRoom as clash:
-            # A repeat never pushes another task out for good, so it gives way itself.
-            state.tasks[task.id].status = "parked"
-            notes.append(
-                f"No room for {task.title} on {task.occurrence:%a %d %b}"
-                + ("." if clash.task.id == task.id else f" without losing {clash.task.title}.")
+                f"Skipped {task.title} on {task.occurrence:%a %-d %b}:"
+                f" {others[0].title} is already then."
             )
         else:
-            state.tasks, state.blocks = plan.state.tasks, plan.state.blocks
-    return notes
+            end = task.fixed_start + timedelta(minutes=task.duration)
+            state.blocks.append(Block(task.id, task.fixed_start, end))
+    return notes, added
+
+
+def _overlapping(state: State, task: Task, now: datetime) -> list[Task]:
+    """What a fixed event collides with that can't simply make way for it."""
+    end = task.fixed_start + timedelta(minutes=state.remaining(task))
+    current = under_way(state, now)
+    found = {}
+    for block in state.blocks:
+        other = state.tasks[block.task_id]
+        if other.id == task.id or block.state != "planned" or other.kind != "task":
+            continue
+        if other.status not in ("active", "waiting"):
+            continue
+        firm = other.fixed_start or (block is current and not other.splittable)
+        if firm and block.start < end and task.fixed_start < block.end:
+            found[other.id] = other
+    return list(found.values())
 
 
 def _occurrence(state, series: Series, day: date, now, settings: Settings) -> Task | None:
@@ -155,15 +281,20 @@ def _occurrence(state, series: Series, day: date, now, settings: Settings) -> Ta
         demand=series.demand,
         splittable=series.splittable,
         guesses=list(series.guesses),
+        max_chunk=series.max_chunk,
         series_id=series.id,
         occurrence=day,
+        pool_since=day,
     )
     if series.start:
         task.fixed_start = datetime.combine(day, series.start)
         return task if task.fixed_start >= now else None
-    task.not_before = datetime.combine(day, series.after or time())
-    task.not_after = datetime.combine(day, series.before) if series.before else day_end(day)
-    if min(task.not_after, settings.end_of_hours(day)) <= now + timedelta(minutes=task.duration):
+    task.after, task.before = series.after, series.before
+    task.not_before, task.not_after = day_start(day), day_end(day)
+    closes = settings.end_of_hours(day)
+    if series.before:
+        closes = min(closes, datetime.combine(day, series.before))
+    if closes <= now + timedelta(minutes=task.duration):
         return None  # too late to start today
     return task
 
@@ -179,18 +310,28 @@ class Calendar:
         self.original = state
         self.state = _copy(state)
         self.now = now
-        self.settings = settings
+        self.settings = settings.on(state)
         self.asker = asker
+
+    def _soon(self) -> datetime:
+        return self.now + timedelta(minutes=self.settings.settled_minutes)
 
     # Adding
 
     def add(self, task: Task, urgent: bool = False) -> Outcome | None:
         """Place a new task. None means the user chose not to add it."""
         if task.fixed_start and task.fixed_start < self.now:
-            raise Problem(f"{task.fixed_start:%a %d %b %-I:%M %p} has already passed.")
+            raise Problem(f"{task.fixed_start:%a %-d %b %-I:%M %p} has already passed.")
         task.id = self.state.next_task_id()
+        first = task.not_before.date() if task.not_before else self.now.date()
+        task.pool_since = max(first, self.now.date())
         self.state.tasks[task.id] = task
-        return self._settle([task.id], task.id, urgent)
+        if urgent and not task.fixed_start:
+            task.urgent = True
+            current = under_way(self.state, self.now)
+            if current and self.state.tasks[current.task_id].splittable:
+                self._stop_current()
+        return self._settle(task.id)
 
     def add_series(self, series: Series) -> Outcome | None:
         series.id = self.state.next_series_id()
@@ -199,15 +340,24 @@ class Calendar:
         new = [t for t in self.state.tasks.values() if t.series_id == series.id]
         if not new:
             raise Problem("That repeat has no days left to happen on.")
-        placed = [t for t in new if t.status == "active"]
+        # Today and the days after are open to a new routine too.
+        rebuild(self.state, self.now, self.settings, keep_until=self._soon())
+        placed = [t for t in new if self.state.tasks[t.id].status == "active"]
+        missing = [t for t in new if self.state.tasks[t.id].status != "active"]
+        notes = [n for n in notes if n.startswith("Skipped")]
+        notes += [
+            f"No room for {t.title} on {t.occurrence:%a %-d %b}."
+            for t in missing
+            if t.status == "waiting"
+        ]
         if not placed:
             raise Problem(" ".join(notes[:3]))
-        if notes:
+        if missing:
             for note in notes[:5]:
                 self._say(note)
             if len(notes) > 5:
                 self._say(f"...and {len(notes) - 5} more like that.")
-            question = f"{series.title} doesn't fit on {len(notes)} of the next {len(new)} days."
+            question = f"{series.title} doesn't fit on {len(missing)} of the next {len(new)} days."
             if self.asker.choose(question, ["Add it on the other days", "Don't add it"]) != 0:
                 return None
         return self._outcome(placed[0].id)
@@ -223,6 +373,13 @@ class Calendar:
         if change.is_empty():
             raise Problem("I couldn't tell what to change. Try saying the new time or value.")
         task = self.state.tasks[task_id]
+        if task.status == "done" and not change.extra:
+            raise Problem(f"{task.title} is already over. If you didn't do it, say you missed it.")
+        current = under_way(self.state, self.now)
+        if current and current.task_id == task_id and (change.duration or 0) > task.duration:
+            # Making it longer while doing it is the same as needing more time.
+            extra = change.duration - task.duration + (change.extra or 0)
+            change = replace(change, duration=None, extra=extra)
         if change.title:
             task.title = change.title
         for name in ("priority", "demand", "splittable"):
@@ -230,42 +387,71 @@ class Calendar:
             if value is not None:
                 setattr(task, name, value)
                 task.guesses = [g for g in task.guesses if g != name]
+        if change.max_part:
+            task.max_chunk, task.splittable = change.max_part, True
         if change.duration:
             task.duration = change.duration
-        if change.extra:
-            task.duration += change.extra
         if change.deadline:
-            task.deadline, task.late_ok = change.deadline, False
+            task.deadline = change.deadline
 
         if task.kind == "reminder":
             self._move_reminder(task, change)
             return self._outcome(task_id)
+        if task.kind == "break":
+            if change.extra:
+                task.duration += change.extra
+            return self._replan(task_id)
 
-        retimed = any((change.day, change.start, change.after, change.before))
-        if retimed:
+        if any((change.day, change.start, change.after, change.before)):
             self._retime(task, change)
-        reshaped = change.duration or change.deadline or change.splittable is not None
-        plan = Plan(self.state, self.now, self.settings)
-        lengthened = False
-        if change.extra and not (retimed or reshaped or task.fixed_start):
-            lengthened = plan.lengthen(task, change.extra)
-            if not lengthened and not task.splittable:
-                if any(b.start < self.now for b in self.state.blocks_of(task_id, "planned")):
-                    raise Problem(
-                        f"{task.title} can't run longer without passing its deadline,"
-                        " your available hours or something fixed."
-                    )
-                plan.clear(task_id)
-        if retimed or reshaped or (change.extra and task.fixed_start):
-            if task.fixed_start:
-                self._drop_planned(task_id)
+            self._drop_planned(task_id)
+        elif change.duration and task.fixed_start:
+            self._drop_planned(task_id)
+        elif change.max_part or change.duration or change.extra or change.splittable is not None:
+            # Parts that haven't started may have the wrong shape now.
+            self.state.blocks = [
+                b
+                for b in self.state.blocks
+                if b.task_id != task_id or b.state != "planned" or b.start < self.now
+            ]
+        if change.duration and self.state.remaining(task) <= 0:
+            return self.done(task_id)
+        if change.extra:
+            self._run_over(task, change.extra)
+        if task.status in ("done", "parked", "waiting"):
+            task.status, task.confirmed = "active", False
+        return self._settle(task_id)
+
+    def _run_over(self, task: Task, minutes: int) -> None:
+        """The user needs longer. Carry straight on if it's under way, or as soon as possible."""
+        task.duration += minutes
+        if task.fixed_start:
+            if task.status == "done":  # it's over, so the rest is ordinary work
+                task.fixed_start, task.resume = None, True
+                if task.series_id:
+                    task.not_before = day_start(task.occurrence)
+                    task.not_after = day_end(task.occurrence)
             else:
-                plan.clear(task_id)
-        if retimed or reshaped or change.extra:
-            task.status = "active"
-            if not task.fixed_start and self.state.remaining(task) <= 0:
-                return self.done(task_id)
-        return self._settle([task_id, *plan.queue], task_id)
+                self._drop_planned(task.id)
+            return
+        current = under_way(self.state, self.now)
+        if current is None or current.task_id != task.id:
+            task.resume = any(b.credit for b in self.state.blocks_of(task.id))
+            return
+        effort = current.effort + minutes
+        length = self.settings.with_rests(effort) if current.work else effort
+        end = current.start + timedelta(minutes=length)
+        blocked = any(b.start < end and b.end > current.start for b in events(self.state))
+        closes = self.settings.end_of_hours(self.now.date())
+        if not blocked and end <= max(closes, current.end):
+            current.end = end
+            if current.work:
+                current.work = effort
+        elif not task.splittable:
+            raise Problem(
+                f"{task.title} can't run longer without passing your available hours"
+                " or something fixed."
+            )
 
     def _move_reminder(self, task: Task, change: Change) -> None:
         moment = datetime.combine(
@@ -273,26 +459,32 @@ class Calendar:
         )
         if moment != task.fixed_start:
             if moment < self.now:
-                raise Problem(f"{moment:%a %d %b %-I:%M %p} has already passed.")
+                raise Problem(f"{moment:%a %-d %b %-I:%M %p} has already passed.")
             task.fixed_start, task.status = moment, "active"
 
     def _retime(self, task: Task, change: Change) -> None:
         planned = self.state.blocks_of(task.id, "planned")
         current = task.fixed_start or (planned[0].start if planned else task.not_before)
         day = change.day or (current.date() if current else self.now.date())
+        task.wanted = None
         if change.start or (task.fixed_start and not (change.after or change.before)):
             moment = datetime.combine(day, change.start or task.fixed_start.time())
             if moment < self.now:
-                raise Problem(f"{moment:%a %d %b %-I:%M %p} has already passed.")
+                raise Problem(f"{moment:%a %-d %b %-I:%M %p} has already passed.")
             task.fixed_start, task.not_before, task.not_after = moment, None, None
-        else:
-            task.fixed_start = None
-            task.not_before = datetime.combine(day, change.after or time())
-            task.not_after = datetime.combine(day, change.before) if change.before else day_end(day)
-            if task.not_after <= self.now:
-                raise Problem(f"{day:%a %d %b} has already passed.")
+            task.after = task.before = None
+            return
+        if change.after or change.before:
+            task.after, task.before = change.after, change.before
+        if change.day or task.fixed_start or task.not_after:
+            task.not_before, task.not_after = day_start(day), day_end(day)
+            closes = datetime.combine(day, task.before) if task.before else day_end(day)
+            if closes <= self.now:
+                raise Problem(f"{day:%a %-d %b} has already passed.")
             if change.day and task.deadline and task.not_before >= task.deadline:
                 task.deadline = None  # they moved it past the old deadline on purpose
+            task.pool_since = max(day, self.now.date())
+        task.fixed_start = None
 
     def change_series(self, series_id: int, change: Change) -> Outcome | None:
         """Change every occurrence from now on."""
@@ -308,6 +500,8 @@ class Calendar:
             if value is not None:
                 setattr(series, name, value)
                 series.guesses = [g for g in series.guesses if g != name]
+        if change.max_part:
+            series.max_chunk, series.splittable = change.max_part, True
         if change.extra:
             series.duration += change.extra
         if change.after or change.before:
@@ -318,23 +512,24 @@ class Calendar:
             series.days = [change.day.weekday()]
         self._remove_upcoming(series_id)
         notes = refresh(self.state, self.now, self.settings)
+        rebuild(self.state, self.now, self.settings, keep_until=self._soon())
         upcoming = [
             t
             for t in self.state.tasks.values()
-            if t.series_id == series_id and t.status in ("active", "parked")
+            if t.series_id == series_id and t.status in ("active", "waiting")
         ]
         if not upcoming:
             raise Problem("That would leave no upcoming days.")
         first = min(upcoming, key=lambda t: (t.status != "active", t.occurrence))
         outcome = self._outcome(first.id)
-        outcome.notes += notes
+        outcome.notes += [n for n in notes if n.startswith("Skipped")]
         return outcome
 
     def _remove_upcoming(self, series_id: int) -> None:
         """Forget occurrences that haven't started. Skipped and finished ones stay on record."""
         gone = set()
         for task in self.state.tasks.values():
-            if task.series_id != series_id or task.status not in ("active", "parked"):
+            if task.series_id != series_id or task.status not in ("active", "waiting", "parked"):
                 continue
             blocks = self.state.blocks_of(task.id)
             if not any(b.start < self.now for b in blocks):
@@ -344,25 +539,30 @@ class Calendar:
 
     def cancel(self, task_id: int) -> Outcome:
         self.state.tasks[task_id].status = "cancelled"
-        Plan(self.state, self.now, self.settings).erase(task_id)
-        return self._outcome(task_id)
+        self._drop_planned(task_id)
+        return self._replan(task_id)
 
     def cancel_series(self, series_id: int) -> Outcome:
         self.state.series[series_id].active = False
         self._remove_upcoming(series_id)
-        return self._outcome(None)
+        return self._replan(None)
 
     # Reporting
 
     def done(self, task_id: int) -> Outcome:
-        self.state.tasks[task_id].status = "done"
-        Plan(self.state, self.now, self.settings).clear(task_id)
-        return self._outcome(task_id)
+        task = self.state.tasks[task_id]
+        for block in self.state.blocks_of(task_id, "planned"):
+            if block.start < self.now:
+                cut(self.state, block, self.now, self.settings)
+        self._drop_planned(task_id)
+        task.status, task.urgent, task.resume = "done", False, False
+        task.confirmed = True
+        return self._replan(task_id, settled=False)
 
     def missed(
         self, task_id: int, fraction: float = 0, remaining: int | None = None
     ) -> Outcome | None:
-        """The user didn't do it, or did only part. What's left moves to the next good slot."""
+        """The user didn't do it, or did only part. What's left goes back in the pool."""
         task = self.state.tasks[task_id]
         started = [
             b for b in self.state.blocks_of(task_id) if b.start < self.now and b.state != "missed"
@@ -371,12 +571,12 @@ class Calendar:
             raise Problem(f"{task.title} hasn't started yet.")
         last = started[-1]
         last.end = min(last.end, self.now)
-        last.state, last.credit = "missed", 0
+        last.state, last.credit, last.work = "missed", 0, None
 
         if task.series_id:
             task.status = "skipped"
-            Plan(self.state, self.now, self.settings).clear(task_id)
-            return self._outcome(task_id)
+            self._drop_planned(task_id)
+            return self._replan(task_id)
 
         if remaining is None:
             others = self.state.remaining(task)
@@ -392,23 +592,23 @@ class Calendar:
         else:
             task.misses += 1
 
-        task.status = "active"
-        task.fixed_start = task.not_before = task.not_after = None
-        if self.state.unplanned(task) < 0:
-            self._drop_planned(task_id)
+        task.status, task.confirmed = "active", False
+        task.fixed_start = task.not_before = task.not_after = task.wanted = None
+        self._drop_planned(task_id)
         if task.misses >= MISSES_BEFORE_ASKING and not self._rethink(task):
             return self.cancel(task_id)
-        outcome = self._settle([task_id], task_id)
-        if outcome and task.deadline and task.deadline <= self.now:
+        outcome = self._replan(task_id)
+        if task.deadline and task.deadline <= self.now:
             outcome.notes.append("Its deadline has passed, so I gave it the next good slot.")
         return outcome
 
     def _rethink(self, task: Task) -> bool:
         """After several misses, ask what would help. False means drop the task."""
         left = self.state.remaining(task)
-        half = max(self.settings.min_chunk_minutes, left // 2)
+        shortest = self.settings.shortest_part_minutes
+        half = max(shortest, left // 2)
         options = {}
-        if left >= 2 * self.settings.min_chunk_minutes:
+        if left >= 2 * shortest:
             options[f"Shrink it to {half} minutes"] = "shrink"
             options["Split it into short pieces"] = "split"
         options["Keep it as it is"] = "keep"
@@ -419,10 +619,8 @@ class Calendar:
         choice = "keep" if picked is None else list(options.values())[picked]
         if choice == "shrink":
             task.duration -= left - half
-            self._drop_planned(task.id)
         elif choice == "split":
-            task.splittable, task.max_chunk = True, self.settings.min_chunk_minutes
-            self._drop_planned(task.id)
+            task.splittable, task.max_chunk = True, shortest
         return choice != "drop"
 
     def _drop_planned(self, task_id: int) -> None:
@@ -430,66 +628,229 @@ class Calendar:
             b for b in self.state.blocks if b.task_id != task_id or b.state != "planned"
         ]
 
+    # Interruptions
+
+    def _stop_current(self) -> Task | None:
+        """Pause the pool task under way. What was done counts, and the rest goes on next."""
+        block = under_way(self.state, self.now)
+        if block is None:
+            return None
+        task = self.state.tasks[block.task_id]
+        cut(self.state, block, self.now, self.settings)
+        if self.state.remaining(task) <= 0:
+            task.status = "done"
+        else:
+            task.resume = True
+        return task
+
+    def pause(self, title: str, minutes: int | None) -> Outcome:
+        """Stop now for this long, or until the user says they're back."""
+        if (away := open_break(self.state)) is not None:
+            self._end_break(away)
+        for task in self.state.tasks.values():
+            if task.kind == "break" and task.status == "active":
+                self._end_break(task)
+        self._stop_current()
+        length = minutes or int(OPEN_BREAK_AHEAD.total_seconds() // 60)
+        task = Task(
+            self.state.next_task_id(),
+            title,
+            kind="break",
+            duration=length,
+            demand=LOW,
+            splittable=False,
+            fixed_start=self.now,
+            open=minutes is None,
+        )
+        self.state.tasks[task.id] = task
+        end = self.now + timedelta(minutes=length)
+        overlapped = [b for b in events(self.state) if b.start < end and b.end > self.now]
+        outcome = self._replan(task.id, settled=False)
+        for block in sorted(overlapped, key=lambda b: b.start):
+            event = self.state.tasks[block.task_id].title
+            if block.start <= self.now:
+                outcome.notes.append(f"{event} is on until {block.end:%-I:%M %p} and stays put.")
+            else:
+                outcome.notes.append(
+                    f"{title} runs into {event} at {block.start:%-I:%M %p}, which stays put."
+                )
+        return outcome
+
+    def _end_break(self, task: Task) -> None:
+        task.duration = max(minutes_between(task.fixed_start, self.now), 0)
+        task.open = False
+        lay_break(self.state, task, self.now)
+        task.status = "done" if task.duration else "cancelled"
+
+    def back(self) -> Outcome:
+        """The user is back from a break, on time, early or late."""
+        breaks = [
+            t
+            for t in self.state.tasks.values()
+            if t.kind == "break"
+            and t.status in ("active", "done")
+            and t.fixed_start.date() == self.now.date()
+        ]
+        if not breaks:
+            raise Problem(
+                "Welcome back! I didn't know you were away. If you lost some time,"
+                ' tell me since when, like "i did nothing since 3".'
+            )
+        task = max(breaks, key=lambda t: t.fixed_start)
+        ended = task.fixed_start + timedelta(minutes=task.duration)
+        if task.status == "done":
+            # Anything they reported finishing since then shows they were here until that point.
+            seen = [
+                b.end
+                for b in self.state.blocks
+                if self.state.tasks[b.task_id].confirmed and b.state == "done" and b.end > ended
+            ]
+            since = max([ended, *seen])
+            trial = _copy(self.state)
+            if _unwind(trial, since, self.now, self.now, self.settings):
+                question = f"What about the time since {since:%-I:%M %p}?"
+                options = [
+                    "I was away, so put that work back in the plan",
+                    "I did what was planned",
+                ]
+                if self.asker.choose(question, options) != 0:
+                    return self._outcome(None)
+                _unwind(self.state, since, self.now, self.now, self.settings)
+                if since == ended:
+                    self._end_break(task)
+        else:
+            self._end_break(task)
+        return self._replan(None, settled=False)
+
+    def lose_time(self, since: datetime, keep: Task | None = None) -> Outcome:
+        """Put pool work planned since then back, because it didn't happen."""
+        kept = (keep.id,) if keep else ()
+        lost = _unwind(self.state, since, self.now, self.now, self.settings, keep=kept)
+        if not lost:
+            raise Problem(f"No pool tasks were planned since {since:%-I:%M %p}.")
+        return self._replan(None, settled=False)
+
+    def work_until(self, end: datetime) -> Outcome:
+        """Let the pool use one day until another time than usual."""
+        day = (end - timedelta(minutes=1)).date()  # midnight belongs to the day it ends
+        self.state.ends[day] = DayEnd(day, end)
+        self.settings = self.settings.on(self.state)
+        return self._replan(None, settled=False)
+
     # Finishing up
 
-    def _settle(self, place: list[int], subject: int, urgent: bool = False) -> Outcome | None:
-        """Place tasks, putting each clash to the user until none are left."""
-        plan = Plan(self.state, self.now, self.settings)
-        before = plan.back_to_back()
-        waiting = place
-        while True:
-            try:
-                plan.place(*waiting, urgent=urgent)
-                break
-            except NoRoom as clash:
-                options = plan.ways_out(clash.task)
-                limit = limit_of(clash.task, self.now)
-                by = f" before {limit:%a %d %b %-I:%M %p}" if limit else ""
-                question = f"There isn't room for {clash.task.title}{by}."
-            except FixedConflict as clash:
-                options = self._fixed_ways_out(plan, clash)
-                names = " and ".join(sorted({t.title for t in clash.others}))
-                question = f"{clash.task.title} overlaps {names}."
-            waiting, urgent = [], False
-            is_new = subject not in self.original.tasks
-            options.append(Option("Don't add it" if is_new else "Leave things as they were", None))
-            log.debug("clash: %s Options: %s", question, [o.label for o in options])
-            picked = self.asker.choose(question, [o.label for o in options])
-            if picked is None or options[picked].plan is None:
-                return None
-            plan = options[picked].plan
-        self.state = plan.state
+    def _replan(self, subject: int | None, settled: bool = True) -> Outcome:
+        """Lay the pool out again without asking anything, and say what no longer fits."""
+        before = _copy(self.original)
+        late = rebuild(before, self.now, self.settings, keep_until=self._soon()).late
+        waiting = _waiting(self.original)
+        keep_until = self._soon() if settled else self.now
+        result = rebuild(self.state, self.now, self.settings, keep_until=keep_until)
         outcome = self._outcome(subject)
+        for task_id in sorted(result.late - late):
+            task = self.state.tasks[task_id]
+            limit = limit_of(task, self.now)
+            outcome.notes.append(f"{task.title} no longer fits {_by(task, limit)}.")
+        outcome.notes += _no_room(self.state, waiting)
+        return outcome
+
+    def _settle(self, subject: int) -> Outcome | None:
+        """Lay the pool out again, putting each new clash to the user until none are left."""
+        is_new = subject not in self.original.tasks
+        never = Option("Don't add it" if is_new else "Leave things as they were", None)
+        while self.state.tasks[subject].fixed_start:
+            task = self.state.tasks[subject]
+            others = _overlapping(self.state, task, self.now)
+            if task.status != "active" or not others:
+                break
+            names = " and ".join(sorted({t.title for t in others}))
+            question = f"{task.title} overlaps {names}."
+            if not self._choose(question, [*self._fixed_ways_out(others, names), never]):
+                return None
+
+        # Something urgent, or not quite finished, pushes back even what was about to start.
+        first = self.state.tasks[subject].urgent or self.state.tasks[subject].resume
+        settled = self.now if first else self._soon()
+        before = _copy(self.original)
+        accepted = rebuild(before, self.now, self.settings, keep_until=self._soon()).late
+        while True:
+            trial = _copy(self.state)
+            result = rebuild(trial, self.now, self.settings, keep_until=settled)
+            late = sorted(result.late - accepted, key=lambda i: (i != subject, i))
+            if not late:
+                break
+            task = self.state.tasks[late[0]]
+            question = f"There isn't room for {task.title} {_by(task, limit_of(task, self.now))}."
+            options = self._late_ways_out(task, trial, result.late)
+            if not self._choose(question, [*options, never]):
+                return None
+            accepted = accepted | {task.id}
+        waiting = _waiting(self.original)
+        self.state = trial
+        outcome = self._outcome(subject)
+        outcome.notes += _no_room(self.state, waiting | {subject})
         log.debug("planned %s: %s", outcome.task, self.state.blocks_of(subject))
         for move in outcome.moved:
             log.debug("moved %s from %s to %s", move.task.title, move.before, move.after)
-        for first, second in sorted(plan.back_to_back() - before):
-            names = self.state.tasks[first].title, self.state.tasks[second].title
-            outcome.notes.append(
-                f"{names[0]} and {names[1]} are both demanding and back to back,"
-                " because nothing else fits."
-            )
         return outcome
 
-    def _fixed_ways_out(self, plan: Plan, clash: FixedConflict) -> list[Option]:
-        names = " and ".join(sorted({t.title for t in clash.others}))
+    def _choose(self, question: str, options: list[Option]) -> bool:
+        """Ask, and take on the chosen state. False means to change nothing."""
+        labels = [option.label for option in options]
+        log.debug("clash: %s Options: %s", question, labels)
+        picked = self.asker.choose(question, labels)
+        if picked is None or options[picked].state is None:
+            return False
+        self.state = options[picked].state
+        return True
+
+    def _late_ways_out(self, task: Task, trial: State, late: set[int]) -> list[Option]:
+        """What the user could give up so that the rest fits. The first is suggested."""
         options = []
-        under_way = any(
-            b.start < self.now for t in clash.others for b in plan.state.blocks_of(t.id, "planned")
-        )
-        if not under_way and all(t.series_id is None for t in clash.others):
-            moved = plan._branch()
-            for other in clash.others:
-                moved.clear(other.id)
-                moved.state.tasks[other.id].fixed_start = None
-                moved.queue.append(other.id)
+        rivals = [
+            t
+            for t in self.state.tasks.values()
+            if in_pool(t) and t.priority < task.priority and limit_of(t, self.now)
+        ]
+        for rival in sorted(rivals, key=lambda t: (t.priority, -t.id)):
+            state = _copy(self.state)
+            self._park(state, rival.id)
+            result = rebuild(_copy(state), self.now, self.settings, keep_until=self._soon())
+            if task.id not in result.late and len(result.late) < len(late):
+                options.append(Option(f"Leave {rival.title} unscheduled", state))
+                break
+        state = _copy(self.state)
+        self._park(state, task.id)
+        options.append(Option(f"Leave {task.title} unscheduled", state))
+        if blocks := trial.blocks_of(task.id, "planned"):
+            end = blocks[-1].end
+            label = f"Finish {task.title} later, on {end:%a %-d %b at %-I:%M %p}"
+            options.append(Option(label, _copy(self.state)))
+        return options
+
+    @staticmethod
+    def _park(state: State, task_id: int) -> None:
+        state.tasks[task_id].status = "parked"
+        state.blocks = [b for b in state.blocks if b.task_id != task_id or b.state != "planned"]
+
+    def _fixed_ways_out(self, others: list[Task], names: str) -> list[Option]:
+        options = []
+        started = any(b.start < self.now for t in others for b in self.state.blocks_of(t.id))
+        if not started and all(t.series_id is None for t in others):
+            moved = _copy(self.state)
+            for other in others:
+                task = moved.tasks[other.id]
+                task.wanted, task.fixed_start = task.fixed_start, None
+                task.pool_since = max(task.wanted.date(), self.now.date())
+                moved.blocks = [b for b in moved.blocks if b.task_id != other.id]
             options.append(Option(f"Move {names} to another time", moved))
-        dropped = plan._branch()
-        for other in clash.others:
-            status = "skipped" if other.series_id else "cancelled"
-            dropped.state.tasks[other.id].status = status
-            dropped.erase(other.id)
-        verb = "Skip" if all(t.series_id for t in clash.others) else "Cancel"
+        dropped = _copy(self.state)
+        for other in others:
+            dropped.tasks[other.id].status = "skipped" if other.series_id else "cancelled"
+            dropped.blocks = [
+                b for b in dropped.blocks if b.task_id != other.id or b.state != "planned"
+            ]
+        verb = "Skip" if all(t.series_id for t in others) else "Cancel"
         options.append(Option(f"{verb} {names} that day", dropped))
         return options
 
@@ -498,6 +859,14 @@ class Calendar:
         moved = moves_between(self.original, self.state, apart_from=subject)
         task = self.state.tasks.get(subject) if subject else None
         return Outcome(self.state, task, moved)
+
+
+def _by(task: Task, limit: datetime | None) -> str:
+    if limit is None:
+        return "in the next four weeks"
+    if limit == task.not_after:
+        return f"on {task.not_before:%a %-d %b}"
+    return f"before {limit:%a %-d %b %-I:%M %p}"
 
 
 def moves_between(old: State, new: State, apart_from: int | None = None) -> list[Moved]:
@@ -512,6 +881,10 @@ def moves_between(old: State, new: State, apart_from: int | None = None) -> list
     return moved
 
 
+def _can_change(task: Task) -> bool:
+    return task.status in ("active", "waiting", "parked")
+
+
 def upcoming(state: State, now: datetime) -> list[Task]:
     """Tasks that can still be changed, soonest first."""
 
@@ -521,7 +894,7 @@ def upcoming(state: State, now: datetime) -> list[Task]:
             return blocks[0].start
         return task.fixed_start or task.deadline or day_start(task.occurrence or date.max)
 
-    return sorted((t for t in state.tasks.values() if t.status in ("active", "parked")), key=when)
+    return sorted((t for t in state.tasks.values() if _can_change(t)), key=when)
 
 
 def recent(state: State, now: datetime) -> list[Task]:
@@ -531,5 +904,10 @@ def recent(state: State, now: datetime) -> list[Task]:
     for block in state.blocks:
         if since <= block.start < now and block.state != "missed" and not block.interrupted:
             latest[block.task_id] = max(block.start, latest.get(block.task_id, since))
-    usable = [i for i in latest if state.tasks[i].status in ("active", "done", "parked")]
+    usable = [
+        i
+        for i in latest
+        if state.tasks[i].status in ("active", "waiting", "done", "parked")
+        and state.tasks[i].kind != "break"
+    ]
     return [state.tasks[i] for i in sorted(usable, key=latest.get, reverse=True)]

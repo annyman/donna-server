@@ -13,7 +13,7 @@ def write(tmp_path, text):
 
 def test_defaults_without_a_file(tmp_path):
     settings = load_settings(tmp_path / "missing.toml")
-    assert settings.slack_percent == 30
+    assert settings.round_minutes == 20
     assert settings.hours[0] == [(time(9), time(21))]
 
 
@@ -21,14 +21,20 @@ def test_the_example_file_is_valid():
     from pathlib import Path
 
     settings = load_settings(Path(__file__).parents[1] / "config.example.toml")
-    assert settings.hours[6] == []
-    assert len(settings.windows(date(2026, 12, 26))) == 2
+    assert settings == load_settings(Path("missing.toml"))
+
+
+def test_a_file_from_before_the_pool_still_works(tmp_path):
+    old = "slack_percent = 30\ngap_minutes = 10\nmin_chunk_minutes = 25\nfreeze_minutes = 120\n"
+    settings = load_settings(write(tmp_path, old + "[hours]\nsun = []"))
+    assert settings.break_minutes == 15
+    assert settings.windows(date(2026, 12, 27)) == []
 
 
 @pytest.mark.parametrize(
     "text, message",
     [
-        ("slack_percent = 200", "slack_percent"),
+        ("round_minutes = 900", "round_minutes"),
         ("slak = 1", "unknown setting"),
         ('[hours]\nmon = [["21:00", "09:00"]]', "not before"),
         ('[hours]\nmon = [["9", "x"]]', "hours.mon"),

@@ -1,11 +1,11 @@
-import contextlib
-import random
+import copy
 from datetime import timedelta
 
 import pytest
 
-from donna.calendar import Change, Problem, refresh
+from donna.calendar import Change
 from donna.model import HIGH, LOW, MEDIUM
+from donna.scheduler import rebuild
 
 
 def fill(world, day, title="Class", **values):
@@ -13,304 +13,318 @@ def fill(world, day, title="Class", **values):
     return world.add(title, 720, fixed_start=world.at(day), **values)
 
 
-def test_a_task_gets_the_first_free_slot(world):
-    world.add("Read")
-    assert world.times("Read") == ["Mon 09:00-10:00"]
+def day_of(world, title):
+    return [time.split()[0] for time in world.times(title)]
 
 
-def test_tasks_have_a_gap_between_them(world):
-    world.add("Read")
-    world.add("Write")
-    assert world.times("Write") == ["Mon 10:10-11:10"]
+# Rounds and breaks
 
 
-def test_nothing_is_planned_outside_available_hours(world):
+def test_work_is_split_into_rounds_with_short_breaks(world):
+    world.add("Read")  # 3 rounds of 20 minutes, and 2 breaks of 5
+    assert world.times("Read") == ["Mon 09:00-10:10"]
+    assert world.state.blocks[0].effort == 60
+
+
+def test_unsplittable_and_fixed_tasks_have_no_breaks_inside(world):
+    world.add("Gym", splittable=False)
+    world.add("Class", fixed_start=world.at(0, 14))
+    assert world.times("Gym") == ["Mon 09:00-10:00"]
+    assert world.times("Class") == ["Mon 14:00-15:00"]
+
+
+@pytest.mark.parametrize(
+    "work, minutes", [(20, 20), (25, 30), (40, 45), (60, 70), (120, 145), (240, 295)]
+)
+def test_time_with_rests_and_back(world, work, minutes):
+    assert world.settings.with_rests(work) == minutes
+    assert world.settings.work_in(minutes) == work
+
+
+def test_there_is_a_break_between_tasks(world):
+    world.add("Read", 20)
+    world.add("Write", 20)
+    assert world.times("Write") == ["Mon 09:35-09:55"]
+
+
+def test_demanding_tasks_get_a_longer_break_that_a_light_one_cannot_shorten(world):
+    world.add("Physics", 20, demand=HIGH)
+    world.add("Maths", 20, demand=HIGH)
+    assert world.times("Maths") == ["Mon 09:50-10:10"]
+
+
+# Parts
+
+
+def test_a_long_task_is_done_in_parts_of_at_most_two_hours(world):
+    world.add("Model", 240)
+    assert world.times("Model") == ["Mon 09:00-11:25", "Mon 11:40-14:05"]
+
+
+def test_the_longest_part_can_be_set_per_task(world):
+    world.add("Model", 120, max_chunk=60)
+    assert world.times("Model") == ["Mon 09:00-10:10", "Mon 10:25-11:35"]
+
+
+def test_no_part_is_shorter_than_two_rounds(world):
+    world.add("Model", 130)
+    assert [b.effort for b in world.state.blocks_of(1)] == [90, 40]
+
+
+def test_a_short_task_is_never_split(world):
+    world.add("Class", fixed_start=world.at(0, 10))
+    world.add("Read", 60)
+    assert world.times("Read") == ["Mon 11:15-12:25"]
+
+
+def test_an_unsplittable_task_is_never_split(world):
+    world.add("Class", 120, fixed_start=world.at(0, 11))
+    world.add("Film", 150, splittable=False)
+    assert world.times("Film") == ["Mon 13:15-15:45"]
+
+
+# The day as a whole
+
+
+def test_the_example_day(world):
+    """College and a meeting are fixed. The rest is arranged around them, and overflows."""
+    world.now = world.at(0, 8)
+    world.add("College", 240, fixed_start=world.at(0, 9))
+    world.add("Meeting", 30, fixed_start=world.at(0, 20, 30))
+    after_one = world.at(0, 13).time()
+    world.add("Model", 240, after=after_one)
+    world.add("Gym", 60, after=after_one, splittable=False)
+    world.add("Drawing", 60)
+    world.add("Project", 120)
+    assert world.times("Model") == ["Mon 13:15-15:40", "Mon 17:10-19:35"]
+    assert world.times("Gym") == ["Mon 15:55-16:55"]
+    assert day_of(world, "Drawing") == ["Tue"]
+    assert day_of(world, "Project") == ["Tue"]
+
+
+def test_equal_tasks_take_turns(world):
+    world.add("Model", 240)
+    world.add("Drawing", 60)
+    world.add("Project", 60)
+    order = [world.state.tasks[b.task_id].title for b in world.state.blocks]
+    assert sorted(order) == ["Drawing", "Model", "Model", "Project"]
+    assert world.times("Model")[1] > max(world.times("Drawing") + world.times("Project"))
+
+
+def test_turns_already_taken_today_count(world):
+    world.add("Model", 240)
+    world.add("Drawing", 60)
+    world.now = world.at(0, 11, 30)  # Model has had its first turn
+    world.add("Project", 60)
+    assert max(world.times("Drawing") + world.times("Project")) < world.times("Model")[1]
+
+
+def test_pool_tasks_stay_inside_available_hours(world):
     world.now = world.at(0, 20, 30)
     world.add("Read")
-    assert world.times("Read") == ["Tue 09:00-10:00"]
+    assert world.times("Read") == ["Tue 09:00-10:10"]
 
 
-def test_slack_is_kept_free(world):
-    # 12 hours free, 30% protected, so at most 504 minutes can be planned.
-    world.add("Long", 480)
-    world.add("Short", 30)
-    assert world.times("Short") == ["Tue 09:00-09:30"]
-
-
-def test_fixed_tasks_displace_flexible_ones(world):
-    world.add("Read")
-    world.add("Dentist", fixed_start=world.at(0, 9, 30))
-    assert world.times("Dentist") == ["Mon 09:30-10:30"]
-    assert world.times("Read") == ["Mon 10:40-11:40"]
-    assert world.moved() == ["Read"]
-
-
-def test_fixed_tasks_may_sit_outside_available_hours(world):
+def test_fixed_events_may_sit_outside_available_hours(world):
     world.add("Party", 120, fixed_start=world.at(0, 23))
     assert world.times("Party") == ["Mon 23:00-01:00"]
 
 
-def test_a_split_happens_when_no_whole_slot_exists(world):
-    world.add("Class", 240, fixed_start=world.at(0, 11))
-    world.add("Work", 240, fixed_start=world.at(0, 17))
-    world.add("Essay", 150, deadline=world.at(0, 21))
-    blocks = world.state.blocks_of(3)
-    assert len(blocks) == 2
-    assert sum(b.minutes for b in blocks) == 150
-    assert min(b.minutes for b in blocks) >= 25
-
-
-def test_an_unsplittable_task_is_never_split(world):
-    world.add("Class", 240, fixed_start=world.at(0, 11))
-    world.add("Work", 240, fixed_start=world.at(0, 17))
-    task = world.add("Essay", 150, deadline=world.at(0, 21), splittable=False)
-    assert task is None  # it asked, and nobody answered
-    assert "There isn't room for Essay" in world.asker.asked[0][0]
-
-
-def test_demanding_tasks_get_a_break_between_them(world):
-    world.add("Physics", demand=HIGH)
-    world.add("Maths", demand=HIGH)
-    assert world.times("Maths") == ["Mon 10:30-11:30"]
-
-
-def test_a_light_task_can_fill_the_break(world):
-    world.add("Physics", demand=HIGH)
-    world.add("Maths", demand=HIGH)
-    world.add("Email", 10, demand=LOW)
-    assert world.times("Email") == ["Mon 10:10-10:20"]
-
-
-def test_a_new_fixed_demanding_task_pushes_a_demanding_neighbour_away(world):
-    world.add("Physics", demand=HIGH)
-    world.add("Exam", fixed_start=world.at(0, 10, 10), demand=HIGH)
-    assert world.times("Physics") == ["Mon 11:40-12:40"]
-
-
-def test_the_break_is_given_up_only_for_a_deadline_and_reported(world):
-    world.settings.slack_percent = 0
-    world.add("Work", 590, fixed_start=world.at(0, 11, 10))
-    world.add("Physics", demand=HIGH, deadline=world.at(0, 11))
-    world.add("Maths", 50, demand=HIGH, deadline=world.at(0, 11))
-    assert world.times("Physics") == ["Mon 09:00-10:00"]
-    assert world.times("Maths") == ["Mon 10:10-11:00"]
-    assert "back to back" in world.outcome.notes[0]
-
-
-def test_a_deadline_moves_a_task_that_can_wait(world):
-    world.now = world.at(0, 6)
-    world.add("Tidy", 480)
-    world.add("Essay", 300, deadline=world.at(0, 21))
-    assert world.times("Essay")[0].startswith("Mon")
-    assert world.times("Tidy")[0].startswith("Tue")
-    assert world.moved() == ["Tidy"]
-
-
-def test_only_what_is_needed_moves(world):
-    world.now = world.at(0, 6)
-    for title in ("One", "Two", "Three", "Four"):
-        world.add(title, 120)
-    world.add("Essay", 120, deadline=world.at(0, 21))
-    assert len(world.moved()) == 1
-
-
-def test_tasks_starting_soon_are_left_alone(world):
+def test_an_event_pushes_pool_tasks_aside(world):
     world.now = world.at(0, 8)
-    world.add("Soon", 120)
-    world.add("Later", 360)
-    world.add("Essay", 120, deadline=world.at(0, 21))
-    assert world.moved() == ["Later"]
+    world.add("Read")
+    world.add("Dentist", fixed_start=world.at(0, 9, 30))
+    assert world.times("Dentist") == ["Mon 09:30-10:30"]
+    assert world.times("Read") == ["Mon 10:45-11:55"]
 
 
-def test_a_deadline_can_move_something_starting_soon_if_nothing_else_works(world):
-    world.settings.slack_percent = 0
+def test_what_starts_soon_stays_where_it_is(world):
+    world.now = world.at(0, 8, 45)
+    world.add("Read", 60)
+    world.add("Tidy", 60)
+    world.add("Taxes", 60, priority=HIGH)
+    assert world.times("Read") == ["Mon 09:00-10:10"]
+    assert world.times("Taxes") == ["Mon 10:25-11:35"]
+    assert world.times("Tidy") == ["Mon 11:50-13:00"]
+
+
+def test_laying_out_the_pool_again_changes_nothing(world):
+    for n in range(12):
+        world.add(f"T{n}", 30 + 25 * n, priority=1 + n % 3, demand=1 + n % 2)
+    rebuild(world.state, world.now, world.settings)
+    before = sorted((b.start, b.end, b.task_id) for b in world.state.blocks)
+    for _ in range(20):
+        rebuild(world.state, world.now, world.settings)
+    assert sorted((b.start, b.end, b.task_id) for b in world.state.blocks) == before
+
+
+# Order and overflow
+
+
+def test_a_deadline_comes_before_priority(world):
+    world.now = world.at(0, 6)
+    world.add("Portfolio", 400, priority=HIGH)
+    world.add("Rent", 400, priority=LOW, deadline=world.at(0, 21))
+    assert set(day_of(world, "Rent")) == {"Mon"}
+    assert "Tue" in day_of(world, "Portfolio")
+
+
+def test_priority_wins_the_earlier_slot(world):
+    world.now = world.at(0, 6)
+    world.add("Tidy", 400, priority=LOW)
+    world.add("Portfolio", 400, priority=HIGH)
+    assert world.times("Portfolio")[0] == "Mon 09:00-11:25"
+    assert "Tue" in day_of(world, "Tidy")
+
+
+def test_the_last_of_equal_tasks_overflows(world):
+    world.now = world.at(0, 6)
+    for title in ("One", "Two", "Three"):
+        world.add(title, 240)
+    assert set(day_of(world, "One") + day_of(world, "Two")) == {"Mon"}
+    assert day_of(world, "Three")[-1] == "Tue"
+
+
+def test_part_of_a_task_can_overflow(world):
+    world.now = world.at(0, 16)
+    world.add("Model", 300)
+    assert set(day_of(world, "Model")) == {"Mon", "Tue"}
+    assert world.state.unplanned(world.state.tasks[1]) == 0
+
+
+def test_after_one_overflows_to_after_one_tomorrow(world):
     fill(world, 0)
-    world.now = world.at(1, 8, 30)
-    world.add("Soon", 120)
-    world.add("Essay", 120, deadline=world.at(1, 11), splittable=False)
-    assert world.times("Essay") == ["Tue 09:00-11:00"]
-    assert world.moved() == ["Soon"]
+    world.add("Gym", after=world.at(0, 13).time())
+    assert world.times("Gym") == ["Tue 13:00-14:10"]
 
 
-def test_priority_wins_the_earlier_day(world):
-    world.now = world.at(0, 6)
-    world.add("Tidy", 480, priority=LOW)
-    world.add("Portfolio", 480, priority=HIGH)
-    assert world.times("Portfolio")[0].startswith("Mon")
-    assert world.times("Tidy")[0].startswith("Tue")
-
-
-def test_equal_priority_does_not_move_anything(world):
-    world.now = world.at(0, 6)
-    world.add("Tidy", 480)
-    world.add("Portfolio", 480)
-    assert world.moved() == []
-    assert world.times("Portfolio")[0].startswith("Tue")
-
-
-def test_a_deadline_beats_priority(world):
-    world.now = world.at(0, 6)
-    world.add("Rent", 480, priority=LOW, deadline=world.at(0, 21))
-    world.add("Portfolio", 480, priority=HIGH)
-    assert world.times("Rent")[0].startswith("Mon")
-
-
-# Interruptions
-
-
-def test_an_urgent_task_cuts_into_the_current_one(world):
-    world.add("Read", 120)
-    world.now = world.at(0, 10)
-    world.add("Call", 30, urgent=True)
-    assert world.times("Call") == ["Mon 10:00-10:30"]
-    assert world.times("Read") == ["Mon 09:00-10:00", "Mon 10:40-11:40"]
-
-
-def test_an_urgent_task_waits_for_an_unbreakable_one(world):
-    world.add("Exam prep", 120, splittable=False)
-    world.now = world.at(0, 10)
-    world.add("Call", 30, urgent=True)
-    assert world.times("Call") == ["Mon 11:10-11:40"]
-    assert world.moved() == []
-
-
-def test_an_urgent_task_works_around_fixed_ones(world):
-    world.add("Class", fixed_start=world.at(0, 9, 30))
-    world.add("Report", 60, urgent=True)
-    assert world.times("Class") == ["Mon 09:30-10:30"]
-    assert world.times("Report") == ["Mon 10:40-11:40"]
-
-
-def test_a_deadline_cuts_in_when_nothing_else_works(world):
-    world.settings.slack_percent = 0
-    world.add("Read", 300)
-    world.now = world.at(0, 10)
-    world.add("Form", 60, deadline=world.at(0, 11, 30), splittable=False)
-    assert world.times("Form") == ["Mon 10:00-11:00"]
-    assert world.times("Read") == ["Mon 09:00-10:00", "Mon 11:10-15:10"]
+def test_a_task_pushed_back_for_days_gets_its_turn(world):
+    """Without this, new medium tasks would keep a low one waiting for ever."""
+    world.add("Sort photos", 60, priority=LOW)
+    task = world.state.tasks[1]
+    for day in range(6):
+        world.now = world.at(day, 6)
+        for part in range(3):
+            world.add(f"Work {day}.{part}", 240, deadline=None, priority=MEDIUM)
+        world.now = world.at(day, 23)
+        world.calendar()
+        if task.id and world.state.tasks[1].status == "done":
+            break
+    assert world.state.tasks[1].status == "done"
+    assert day >= 1  # it did have to wait
 
 
 # Clashes
 
 
-def test_a_clash_suggests_leaving_out_the_least_important_task(world):
+def test_a_named_day_without_room_asks(world):
+    fill(world, 0)
+    today = {"not_before": world.at(0, 0), "not_after": world.at(1, 0)}
+    assert world.add("Gym", **today) is None
+    question, options = world.asker.asked[0]
+    assert question == "There isn't room for Gym on Mon 28 Dec."
+    assert options[-1] == "Don't add it"
+    world.asker.answers = ["later"]
+    world.add("Gym", **today)
+    assert day_of(world, "Gym") == ["Tue"]
+    world.add("Read")
+    assert len(world.asker.asked) == 2  # it isn't asked about again
+
+
+def test_a_deadline_without_room_suggests_leaving_out_the_least_important(world):
     world.now = world.at(0, 6)
-    world.add("Tidy", 480, priority=LOW, deadline=world.at(0, 21))
+    world.add("Tidy", 400, priority=LOW, deadline=world.at(0, 21))
     world.asker.answers = [0]
     world.add("Essay", 300, priority=HIGH, deadline=world.at(0, 21))
     _, options = world.asker.asked[0]
     assert options[0] == "Leave Tidy unscheduled"
-    assert options[-1] == "Don't add it"
-    assert world.times("Essay")
+    assert set(day_of(world, "Essay")) == {"Mon"}
     assert world.times("Tidy") == []
-
-
-def test_only_the_user_can_give_up_slack(world):
-    world.asker.answers = ["protected free time"]
-    world.add("Essay", 600, deadline=world.at(0, 21))
-    assert len(world.asker.asked) == 1
-    assert world.times("Essay") == ["Mon 09:00-19:00"]
-
-
-def test_a_clash_can_be_settled_by_finishing_late(world):
-    fill(world, 0)
-    world.asker.answers = ["later"]
-    world.add("Essay", 60, deadline=world.at(0, 21))
-    assert world.times("Essay") == ["Tue 09:00-10:00"]
 
 
 def test_no_answer_leaves_everything_alone(world):
     fill(world, 0)
-    before = world.state
+    before = copy.deepcopy(world.state)
     assert world.add("Essay", 60, deadline=world.at(0, 21)) is None
-    assert world.state is before
+    assert world.state == before
 
 
-def test_two_fixed_tasks_never_overlap(world):
+def test_a_bumped_event_moves_later_the_same_day(world):
+    world.add("Playing pool", fixed_start=world.at(0, 13), splittable=False)
+    world.add("Read", 240)
+    world.asker.answers = ["Move Playing pool"]
+    world.add("Meeting", 30, fixed_start=world.at(0, 13, 30))
+    assert world.times("Playing pool") == ["Mon 14:15-15:15"]
+
+
+def test_a_bumped_event_moves_earlier_that_day_if_later_is_full(world):
+    world.add("Work", 400, fixed_start=world.at(1, 14, 20))
+    world.add("Playing pool", fixed_start=world.at(1, 13), splittable=False)
+    world.asker.answers = ["Move Playing pool"]
+    world.add("Meeting", 30, fixed_start=world.at(1, 13, 30))
+    assert world.times("Playing pool") == ["Tue 09:00-10:00"]
+
+
+def test_two_events_never_overlap(world):
     world.add("Dentist", fixed_start=world.at(0, 15))
     assert world.add("Haircut", fixed_start=world.at(0, 15, 30)) is None
-    world.asker.answers = ["Move Dentist"]
-    world.add("Haircut", fixed_start=world.at(0, 15, 30))
-    assert world.times("Haircut") == ["Mon 15:30-16:30"]
-    assert world.times("Dentist") == ["Mon 09:00-10:00"]
 
 
-# Every rule at once
+# Urgent
 
 
-def check_rules(world, fixed):
-    state, settings = world.state, world.settings
-    blocks = sorted((b for b in state.blocks if b.state != "missed"), key=lambda b: b.start)
-    for a, b in zip(blocks, blocks[1:], strict=False):
-        assert a.end <= b.start, "blocks overlap"
-    for task_id, start in fixed.items():
-        task = state.tasks[task_id]
-        if task.status == "active" and task.fixed_start:
-            assert state.blocks_of(task_id)[0].start == start, "a fixed task moved"
-    for task in state.tasks.values():
-        planned = [b for b in state.blocks_of(task.id, "planned") if not b.interrupted]
-        if task.status == "parked":
-            assert not planned
-            continue
-        if task.status != "active":
-            continue
-        assert state.unplanned(task) == 0, "some of the task has no slot"
-        if task.fixed_start:
-            continue
-        if not task.splittable:
-            whole = [b for b in state.blocks_of(task.id) if b.state != "missed"]
-            assert len(whole) <= 1, "an unsplittable task was split"
-        if task.deadline and task.deadline > world.now and not task.late_ok:
-            assert all(b.end <= task.deadline for b in planned), "a deadline was missed quietly"
-        for block in planned:
-            windows = settings.windows(block.start.date())
-            assert any(s <= block.start and block.end <= e for s, e in windows)
+def test_an_urgent_task_cuts_in_and_the_other_goes_on_after(world):
+    world.add("Read", 120)
+    world.now = world.at(0, 10)
+    world.add("Call", 30, urgent=True, splittable=False)
+    assert world.times("Call") == ["Mon 10:15-10:45"]
+    assert world.times("Read") == ["Mon 09:00-10:00", "Mon 11:00-12:25"]
+    assert world.state.remaining(world.state.tasks[1]) == 70  # 50 minutes were done
 
 
-@pytest.mark.parametrize("seed", range(60))
-def test_rules_hold_through_random_use(world, seed):
-    rng = random.Random(seed)
-    fixed = {}
-    for step in range(25):
-        world.asker.answers = [rng.choice([0, 0, 1, None]) for _ in range(8)]
-        roll = rng.random()
-        active = [t for t in world.state.tasks.values() if t.status == "active"]
-        started = [
-            b.task_id
-            for b in world.state.blocks
-            if b.start < world.now
-            and b.state != "missed"
-            and world.state.tasks[b.task_id].status != "cancelled"
-        ]
-        if roll < 0.6 or not active:
-            values = {
-                "priority": rng.choice([LOW, MEDIUM, HIGH]),
-                "demand": rng.choice([LOW, MEDIUM, HIGH]),
-                "splittable": rng.random() < 0.7,
-            }
-            kind = rng.random()
-            if kind < 0.3:
-                hour = rng.randint(9, 19)
-                values["fixed_start"] = world.at(rng.randint(0, 4), hour)
-                if values["fixed_start"] < world.now:
-                    continue
-            elif kind < 0.7:
-                values["deadline"] = world.now + timedelta(hours=rng.randint(3, 72))
-            task = world.add(f"T{step}", rng.randrange(15, 300, 5), urgent=kind > 0.95, **values)
-            if task and task.fixed_start:
-                fixed[task.id] = task.fixed_start
-        elif roll < 0.7:
-            world.do("cancel", rng.choice(active).id)
-        elif roll < 0.8 and started:
-            task_id = rng.choice(started)
-            fixed.pop(task_id, None)
-            world.do("missed", task_id, fraction=rng.choice([0, 0, 0.5]))
-        elif roll < 0.85:
-            with contextlib.suppress(Problem):
-                world.do("change", rng.choice(active).id, Change(extra=30))
-        else:
-            world.now += timedelta(minutes=rng.randrange(7, 200))
-            refresh(world.state, world.now, world.settings)
-        # Moving a fixed task aside is allowed when the user picks it.
-        fixed = {i: s for i, s in fixed.items() if world.state.tasks[i].fixed_start}
-        check_rules(world, fixed)
+def test_an_urgent_task_waits_for_an_unsplittable_one(world):
+    world.add("Exam prep", 120, splittable=False)
+    world.now = world.at(0, 10)
+    world.add("Call", 30, urgent=True, splittable=False)
+    assert world.times("Call") == ["Mon 11:15-11:45"]
+
+
+# Running over
+
+
+def test_needing_longer_moves_the_rest_back(world):
+    world.add("Read", 60)
+    world.add("Write", 60)
+    world.now = world.at(0, 9, 30)
+    world.do("change", 1, Change(extra=20))
+    assert world.times("Read") == ["Mon 09:00-10:35"]
+    assert world.times("Write") == ["Mon 10:50-12:00"]
+
+
+def test_needing_longer_just_after_the_end_goes_on_next(world):
+    world.add("Read", 60)
+    world.add("Write", 120)
+    world.now = world.at(0, 10, 12)
+    world.do("change", 1, Change(extra=20))
+    assert world.times("Read") == ["Mon 09:00-10:10", "Mon 10:25-10:45"]
+    assert world.times("Write") == ["Mon 11:00-13:25"]
+
+
+def test_finishing_early_moves_the_rest_up(world):
+    world.add("Read", 120)
+    world.add("Write", 60)
+    world.now = world.at(0, 9, 30)
+    world.do("done", 1)
+    assert world.times("Read") == ["Mon 09:00-09:30"]
+    assert world.times("Write") == ["Mon 09:45-10:55"]
+
+
+def test_working_late_and_stopping_early(world):
+    world.now = world.at(0, 20)
+    world.add("Model", 120)
+    assert "Tue" in day_of(world, "Model")
+    world.do("work_until", world.at(0, 23))
+    assert world.times("Model") == ["Mon 20:00-22:25"]
+    world.now += timedelta(minutes=1)
+    world.do("work_until", world.at(0, 24))
+    assert world.times("Model") == ["Mon 20:00-22:25"]

@@ -28,9 +28,9 @@ def test_each_task_has_a_row_with_its_own_priority_and_load(world, lines):
     world.add("Tidy", 30, priority=LOW, demand=LOW)
     table = lines()
     row = next(cells(line) for line in table if "Physics" in line)
-    assert row[1:] == ["9:00 AM - 11:00 AM", "2h", "Physics", "High", "High ?"]
+    assert row[1:] == ["9:00 AM - 11:25 AM", "2h 25", "6 x 20 min", "Physics", "High", "High ?"]
     row = next(cells(line) for line in table if "Tidy" in line)
-    assert row[1:] == ["11:10 AM - 11:40 AM", "30 min", "Tidy", "Low", "Low"]
+    assert row[1:] == ["11:40 AM - 12:15 PM", "35 min", "1 x 20 + 10 min", "Tidy", "Low", "Low"]
 
 
 def timeline(output):
@@ -45,9 +45,9 @@ def test_the_timeline_follows_the_table(world, lines):
     assert "now" in now
     assert "Physics" in middle and "Dentist" in middle and "free" in middle
     assert axis.endswith("▶")
-    assert [word for word in labels.split()] == ["9am", "11am", "3pm", "4pm", "9pm"]
+    assert [word for word in labels.split()] == ["9am", "11:25am", "3pm", "4pm", "9pm"]
     first, second = (len(part) for part in top.split())
-    assert first == pytest.approx(2 * second, abs=1)  # to scale
+    assert first == pytest.approx(second * 145 / 60, abs=2)  # to scale
     assert ticks.index("│") == top.index("▐")
 
 
@@ -136,7 +136,7 @@ def test_a_day_fits_a_normal_terminal(world, lines):
     table = lines(width=80)
     assert table[2].endswith("╮")  # nothing was cut off at the edge
     assert all(len(line) <= 80 for line in timeline(table))
-    row = next(cells(line) for line in table if "9:00 AM - 10:00 AM" in line)
+    row = next(cells(line) for line in table if "9:00 AM - 10:10 AM" in line)
     assert row[-3:] == ["Medium", "Medium", "Tue 29 Dec 9pm"]
 
 

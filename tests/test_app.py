@@ -118,7 +118,7 @@ READ = {"title": "read", "duration_minutes": 60}
 
 def test_adding_a_task(rig):
     out = rig.say("read for an hour", [READ])
-    assert "Added Read: Today, Mon 28 Dec, 9:00 AM - 10:00 AM." in out
+    assert "Added Read: Today, Mon 28 Dec, 9:00 AM - 10:10 AM." in out
     assert "Priority: Medium   Load: Medium" in out
 
 
@@ -186,7 +186,7 @@ def test_routines_show_in_weeks_beyond_those_planned_and_are_not_saved(rig):
 
 def test_a_missing_duration_is_asked_for(rig):
     out = rig.say("read", [{"title": "read"}], answers=["1h30"])
-    assert "9:00 AM - 10:30 AM" in out
+    assert "9:00 AM - 10:50 AM" in out
 
 
 def test_no_duration_means_no_task(rig):
@@ -250,8 +250,7 @@ def test_missing_everything_today_is_one_undoable_change(rig):
     rig.say("write", [{"title": "write", "duration_minutes": 60}])
     rig.now += timedelta(hours=3)
     out = rig.say("I did nothing today", intent="missed", entry="all_today")
-    assert "Moved Read to Today, Mon 28 Dec, 12:00 PM - 1:00 PM" in out
-    assert "Moved Write" in out
+    assert "12:00 PM - 1:10 PM" in out and "1:25 PM - 2:35 PM" in out
     rig.say("undo")
     assert all(b.start.hour < 12 for b in rig.store.load().blocks)
 
@@ -267,7 +266,7 @@ def test_half_done(rig):
     out = rig.say(
         "half done", [{"done_fraction": 0.5}], intent="missed", partly_done=True, entry="Read"
     )
-    assert "12:00 PM - 1:00 PM" in out
+    assert "12:00 PM - 1:10 PM" in out
 
 
 def test_stopping_a_routine(rig):
@@ -505,3 +504,76 @@ def test_long_calendars_fit_in_one_question(rig):
 )  # fmt: skip
 def test_durations(text, minutes):
     assert parse_duration(text) == minutes
+
+
+# The pool
+
+
+POOL = [
+    {"title": "3d modelling", "duration_minutes": 240, "after_time": "13:00"},
+    {"title": "gym", "duration_minutes": 60, "after_time": "13:00", "unbreakable": True},
+    {"title": "drawing", "duration_minutes": 45},
+]
+
+
+def test_a_dump_of_tasks_is_one_change_with_one_timetable(rig):
+    rig.say("college 9 to 1", [{**READ, "title": "college", "start_time": "09:00"}])
+    out = rig.say("model, gym and draw", POOL)
+    assert out.count("Added ") == 3
+    assert out.count("Today, Mon 28 Dec\n") == 1
+    assert "6 x 20 min" in out
+    rig.say("undo")
+    assert [t.title for t in rig.store.load().tasks.values()] == ["College"]
+
+
+def test_a_day_the_model_made_up_does_not_stop_overflow(rig):
+    rig.say("class", [{"title": "class", "start_time": "09:00", "duration_minutes": 720}])
+    read = {**READ, "date": "2026-12-28"}
+    out = rig.say("read for an hour", [read])
+    assert "Added Read: Tomorrow" in out and not rig.asker.asked
+    rig.say("write for an hour today", [{**read, "title": "write"}])
+    assert "There isn't room for Write on Mon 28 Dec" in rig.asker.asked[0][0]
+
+
+def test_a_longest_part_can_be_said(rig):
+    rig.say("model 2h max 1h at a time", [{**POOL[0], "max_part_minutes": 60}], splittable=False)
+    assert {b.effort for b in rig.store.load().blocks} == {60}
+
+
+def test_interruptions_need_no_models(rig):
+    rig.say("read", [{**READ, "duration_minutes": 120}])
+    rig.clef = rig.cloud_status = None
+    rig.now += timedelta(hours=1)
+    out = rig.say("having lunch now, 40 min")
+    assert "Lunch until 10:40 AM" in out
+    assert "10:40 AM - 12:05 PM" in out
+    rig.now += timedelta(minutes=10)
+    assert "Welcome back" in rig.say("I'm back")
+    assert "10:10 AM - 11:35 AM" in rig.say("")
+    rig.now += timedelta(hours=1)
+    assert "from now" in rig.say("i did nothing since 10")
+    assert "now runs until 11:00 PM" in rig.say("i can work till 11 today")
+    assert rig.ok
+
+
+def test_a_break_without_a_length_asks_once(rig):
+    rig.say("read", [{**READ, "duration_minutes": 120}])
+    out = rig.say("taking a break")
+    assert "How long for?" in rig.asker.asked[0][0]
+    assert 'until you say "i\'m back"' in out
+    out = rig.say("having lunch", answers=["20 min"])
+    assert "Lunch until 9:20 AM" in out
+
+
+def test_clef_understands_other_wordings_of_a_break(rig):
+    out = rig.say("gonna stuff my face with pizza for 25 min", intent="pause")
+    assert "Break until 9:25 AM" in out
+    assert not rig.cloud_requests
+
+
+def test_only_one_thing_done(rig):
+    rig.say("read and draw", [READ, {**READ, "title": "drawing"}])
+    rig.now += timedelta(hours=5)
+    out = rig.say("i only did drawing", entry="Drawing")
+    assert "2:00 PM - 3:10 PM" in out
+    assert [t.status for t in rig.store.load().tasks.values()] == ["active", "done"]

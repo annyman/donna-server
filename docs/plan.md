@@ -1,42 +1,63 @@
-# Donna v1: the agreed rules
+# Donna: the agreed rules
+
+Donna works like a CPU scheduler where you are the CPU. Fixed events are reserved time. Tasks without
+a start time wait in a pool, and Donna arranges the pool through the day.
 
 ## Adding
 
-- Donna places the task, shows what moved, and offers undo.
 - A task needs a duration and a reminder needs a time. Donna asks if they are missing, and adds
   nothing if you don't answer. Other guesses are marked with `?`.
+- One sentence can hold many tasks. It is one change, with one timetable and one undo.
+- A task joins today's pool, or the next day's once the available hours are over.
 
 ## Never broken
 
-- Fixed tasks stay where they are, and nothing overlaps.
-- Donna plans flexible tasks only inside the available hours. A task you give an exact time may
-  sit outside them.
-- Tasks that can't be split are never split or interrupted. If you report one as half done, the
-  rest gets its own slot.
-- Pieces are at least 25 minutes. What is left of an interrupted task can be shorter.
+- Fixed events stay where they are, and nothing overlaps.
+- Pool tasks stay inside the available hours. An event you give a time may sit outside them.
+- Unsplittable tasks are done in one go, unless you interrupt them yourself.
+- Every unfinished minute is on the timetable or listed as having no slot.
 
-## Then, in this order
+## Order in the pool
 
-1. **Deadlines.** "By Friday" means the end of Friday's available hours.
-2. **Priority.** A more important task takes a less important one's slot if that gets it done on an
-   earlier day.
-3. **Breaks.** Two demanding tasks have at least 30 minutes between them, which a light task can
-   fill. Given up only to save a deadline, and Donna says so.
-4. **Calm.** As few moves as possible, and nothing starting in the next 2 hours unless something is
-   urgent or a deadline needs it.
+1. **Urgent** tasks, which cut into a splittable task under way.
+2. **What you were doing** when something interrupted it.
+3. **Deadlines**, nearest first. "By Friday" means the end of Friday's available hours.
+4. **Priority.** Equal tasks take turns within a day.
 
-## The rest
+A task pushed back counts as one priority level higher for every 2 days without progress, up to
+High, so nothing waits for ever.
 
-- **Slack:** 30% of each day's remaining free time stays unplanned, with 10 minutes between tasks.
-  Only you can give it up, by choosing to in a clash or by calling a task urgent.
-- **No deadline:** a slot within 7 days if there is one, otherwise within 28.
-- **Urgent:** starts as soon as anything fixed or unsplittable allows. What it interrupts moves.
-- **Clashes:** Donna shows the ways out and suggests leaving out the least important task.
-- **Done:** assumed once the time has passed, unless you say otherwise.
-- **Missed:** moves to the next good slot. After three misses, Donna asks whether to shrink, split
-  or drop it. A missed repeat is skipped.
-- **Repeats:** daily and weekly, kept on the calendar four weeks ahead. Looking further ahead shows where they
-  would go.
+## Rounds and parts
+
+- **Rounds:** 20 minutes of work, then 5 minutes off. Breaks come on top of the work you asked for.
+  Fixed events and unsplittable tasks have no breaks inside.
+- **Parts:** at most 2 hours of work, or the maximum you give for a task, and at least 40 minutes. A
+  task shorter than two such parts isn't split.
+- **Between tasks or parts:** 15 minutes, or 30 between two demanding tasks. The 30 is given up only
+  to meet a limit.
+
+## When it doesn't fit
+
+- What doesn't fit overflows to the next day: lowest priority first, then the one added last. A
+  splittable task can do a part on each day. "After 1 pm" still holds on the next day.
+- If you named the day, or gave a deadline, Donna asks instead.
+- A routine without a time is skipped on a full day, so it never piles up.
+- An event that makes way for another moves later that day, else earlier that day, else to the next.
+
+## Changes during the day
+
+- After every change the whole pool is arranged again from nothing. Only the task under way and what
+  starts within 30 minutes stay.
+- **A meal or break** pauses the task under way and moves the rest back. Without a length, everything
+  waits until you say you're back. It never moves an event.
+- **Lost time:** pool work planned since then goes back in the pool. What you reported as done stays.
+- **Early or late:** the rest moves up or back.
+- **Running out of day:** work overflows, unless you say you can work later.
+- **Done** is assumed once the time has passed, unless you say otherwise.
+- **Missed** tasks go back in the pool. After three misses, Donna asks whether to shrink, split or
+  drop it. A missed repeat is skipped.
+- **Repeats:** daily and weekly, kept on the calendar four weeks ahead. Looking further ahead shows
+  where they would go.
 
 ## Later
 

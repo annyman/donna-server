@@ -25,7 +25,7 @@ def test_a_missed_task_gets_the_next_slot(world):
     task = world.add("Read")
     world.now = world.at(0, 12)
     world.do("missed", task.id)
-    assert world.times("Read") == ["Mon 12:00-13:00"]
+    assert world.times("Read") == ["Mon 12:00-13:10"]
 
 
 def test_a_half_done_task_keeps_only_what_is_left(world):
@@ -33,7 +33,7 @@ def test_a_half_done_task_keeps_only_what_is_left(world):
     world.now = world.at(0, 12)
     world.do("missed", task.id, fraction=0.5)
     left = world.state.blocks_of(task.id, "planned")
-    assert [b.minutes for b in left] == [60]
+    assert [b.effort for b in left] == [60]
     assert world.state.tasks[task.id].misses == 0
 
 
@@ -41,7 +41,7 @@ def test_the_time_left_can_be_given_in_minutes(world):
     task = world.add("Read", 60)
     world.now = world.at(0, 12)
     world.do("missed", task.id, remaining=90)
-    assert [b.minutes for b in world.state.blocks_of(task.id, "planned")] == [90]
+    assert [b.effort for b in world.state.blocks_of(task.id, "planned")] == [90]
 
 
 def test_a_task_that_has_not_started_cannot_be_missed(world):
@@ -54,7 +54,7 @@ def test_missing_a_passed_deadline_still_finds_a_slot(world):
     task = world.add("Form", deadline=world.at(0, 11))
     world.now = world.at(0, 12)
     world.do("missed", task.id)
-    assert world.times("Form") == ["Mon 12:00-13:00"]
+    assert world.times("Form") == ["Mon 12:00-13:10"]
     assert "deadline has passed" in world.outcome.notes[0]
 
 
@@ -78,8 +78,7 @@ def test_three_misses_can_split_the_task(world):
     world.asker.answers = ["Split"]
     task = miss_three_times(world)
     planned = world.state.blocks_of(task.id, "planned")
-    assert sum(b.minutes for b in planned) == 120
-    assert all(25 <= b.minutes < 50 for b in planned)
+    assert [b.effort for b in planned] == [40, 40, 40]
 
 
 def test_three_misses_can_drop_the_task(world):
@@ -91,7 +90,7 @@ def test_three_misses_can_drop_the_task(world):
 
 def test_no_answer_after_three_misses_keeps_the_task(world):
     task = miss_three_times(world)
-    assert [b.minutes for b in world.state.blocks_of(task.id, "planned")] == [120]
+    assert [b.effort for b in world.state.blocks_of(task.id, "planned")] == [120]
 
 
 def test_finishing_early_frees_the_rest(world):
@@ -140,7 +139,7 @@ def test_a_task_can_move_to_a_day(world):
 def test_a_flexible_task_moved_to_a_day_stays_on_it(world):
     task = world.add("Read")
     world.do("change", task.id, Change(day=date(2026, 12, 30), after=time(17)))
-    assert world.times("Read") == ["Wed 17:00-18:00"]
+    assert world.times("Read") == ["Wed 17:00-18:10"]
 
 
 def test_moving_into_the_past_is_refused(world):
@@ -154,15 +153,15 @@ def test_running_over_pushes_the_next_task_back(world):
     world.add("Write")
     world.now = world.at(0, 9, 30)
     world.do("change", task.id, Change(extra=30))
-    assert world.times("Read") == ["Mon 09:00-10:30"]
-    assert world.times("Write") == ["Mon 10:40-11:40"]
+    assert world.times("Read") == ["Mon 09:00-10:50"]
+    assert world.times("Write") == ["Mon 11:05-12:15"]
 
 
 def test_changing_priority_clears_the_doubt_and_moves_nothing(world):
     task = world.add("Read", guesses=["priority"])
     world.do("change", task.id, Change(priority=HIGH))
     assert world.outcome.task.guesses == []
-    assert world.times("Read") == ["Mon 09:00-10:00"]
+    assert world.times("Read") == ["Mon 09:00-10:10"]
 
 
 def test_a_task_left_out_comes_back_when_given_a_day(world):
@@ -170,7 +169,7 @@ def test_a_task_left_out_comes_back_when_given_a_day(world):
     world.state.tasks[task.id].status = "parked"
     world.state.blocks.clear()
     world.do("change", task.id, Change(day=date(2026, 12, 29)))
-    assert world.times("Read") == ["Tue 09:00-10:00"]
+    assert world.times("Read") == ["Tue 09:00-10:10"]
 
 
 # Repeats

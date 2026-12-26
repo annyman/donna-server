@@ -50,6 +50,16 @@ def read_days(sentence: str, today: date) -> tuple[date, date] | None:
     return found, found
 
 
+def names_today(sentence: str, today: date) -> bool:
+    """Whether the sentence itself says today, so that the task must not overflow."""
+    text = sentence.lower()
+    if re.search(
+        rf"\b(today|tonight|this (morning|afternoon|evening)|now|{today:%A})\b", text, re.I
+    ):
+        return True
+    return any(_read_date(match, today) == today for match in _DATE.finditer(text))
+
+
 def _read_date(match: re.Match, today: date) -> date | None:
     day = int(match[1] or match[4])
     month = MONTHS.index((match[2] or match[3])[:3]) + 1

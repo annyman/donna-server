@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from pathlib import Path
 
 from dotenv import dotenv_values
 
+from .model import State
+
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 Window = tuple[time, time]
+# Settings from before tasks were pooled. Old files may still have them.
+RETIRED = ("slack_percent", "gap_minutes", "min_chunk_minutes", "freeze_minutes")
 
 
 class ConfigError(Exception):
@@ -24,19 +28,41 @@ def _default_hours() -> list[list[Window]]:
 
 @dataclass
 class Settings:
-    slack_percent: int = 30
-    gap_minutes: int = 10
+    round_minutes: int = 20
+    rest_minutes: int = 5
+    break_minutes: int = 15
     recovery_minutes: int = 30
-    min_chunk_minutes: int = 25
-    freeze_minutes: int = 120
+    longest_part_minutes: int = 120
+    shortest_part_minutes: int = 40
+    settled_minutes: int = 30
     confidence: float = 0.7
     hours: list[list[Window]] = field(default_factory=_default_hours)
+    # Set from the calendar, not the file: days the user said they can work until another time.
+    ends: dict[date, datetime] = field(default_factory=dict)
+
+    def on(self, state: State) -> Settings:
+        """These settings with the calendar's exceptions to the usual hours."""
+        return replace(self, ends={day: known.end for day, known in state.ends.items()})
 
     def windows(self, day: date) -> list[tuple[datetime, datetime]]:
-        return [
+        usual = [
             (datetime.combine(day, start), datetime.combine(day, end))
             for start, end in self.hours[day.weekday()]
         ]
+        if not (end := self.ends.get(day)):
+            return usual
+        kept = [(start, min(stop, end)) for start, stop in usual if start < end]
+        start = kept.pop()[0] if kept else datetime.combine(day, time(9))
+        return [*kept, (start, end)] if start < end else kept
+
+    def with_rests(self, work: int) -> int:
+        """How long this much work takes, with a short break between rounds."""
+        return work + self.rest_minutes * (max(work - 1, 0) // self.round_minutes)
+
+    def work_in(self, minutes: int) -> int:
+        """How much work gets done in this long. The reverse of `with_rests`."""
+        rounds, rest = divmod(minutes, self.round_minutes + self.rest_minutes)
+        return rounds * self.round_minutes + min(rest, self.round_minutes)
 
     def end_of_hours(self, day: date) -> datetime:
         """What "by Friday" means: the end of that day's available hours."""
@@ -86,15 +112,19 @@ def load_settings(path: Path | None = None) -> Settings:
         raise ConfigError(f"{path}: {error}") from None
 
     limits = {
-        "slack_percent": (0, 90),
-        "gap_minutes": (0, 120),
+        "round_minutes": (5, 240),
+        "rest_minutes": (0, 60),
+        "break_minutes": (0, 120),
         "recovery_minutes": (0, 240),
-        "min_chunk_minutes": (5, 240),
-        "freeze_minutes": (0, 1440),
+        "longest_part_minutes": (10, 720),
+        "shortest_part_minutes": (5, 240),
+        "settled_minutes": (0, 240),
         "confidence": (0, 1),
     }
     hours = raw.pop("hours", {})
     for name, value in raw.items():
+        if name in RETIRED:
+            continue
         if name not in limits:
             raise ConfigError(f"{path}: unknown setting {name!r}")
         low, high = limits[name]

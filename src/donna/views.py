@@ -12,7 +12,18 @@ from rich.table import Table
 
 from .calendar import Moved, Outcome
 from .config import Settings
-from .model import HIGH, LEVELS, LOW, MEDIUM, State, Task, day_end, day_start, minutes_between
+from .model import (
+    HIGH,
+    LEVELS,
+    LOW,
+    MEDIUM,
+    Block,
+    State,
+    Task,
+    day_end,
+    day_start,
+    minutes_between,
+)
 from .scheduler import round_up
 from .timeline import Bar, colour, hours_around, short_time, show_timeline
 
@@ -26,6 +37,14 @@ class Row:
     kind: str  # past | now | next | free | reminder
     title: str = "Free"
     task: Task | None = None
+    block: Block | None = None
+
+
+def rounds(work: int, size: int) -> str:
+    """The short sessions in a part, such as "6 x 20 min"."""
+    count, rest = divmod(work, size)
+    text = f"{count} x {size}" + (f" + {rest}" if rest else "")
+    return f"{text} min"
 
 
 def length(minutes: int) -> str:
@@ -63,7 +82,7 @@ def day_rows(state: State, day: date, now: datetime, settings: Settings) -> list
             kind = "past"
         else:
             kind = "now" if block.start <= now else "next"
-        rows.append(Row(block.start, block.end, kind, title, task))
+        rows.append(Row(block.start, block.end, kind, title, task, block))
 
     busy = sorted((r.start, r.end) for r in rows)
     for start, end in settings.windows(day):
@@ -100,7 +119,7 @@ def show_day(console: Console, state: State, day: date, now: datetime, settings:
     if not listed:
         console.print("  Nothing planned.")
         return
-    _show_table(console, listed)
+    _show_table(console, listed, settings)
 
     # A task split over the day keeps one number and colour.
     bars, numbers = [], _numbers(listed)
@@ -134,16 +153,20 @@ def _numbers(rows: list[Row]) -> dict[int, int]:
     return {task_id: number for number, task_id in enumerate(ids, 1)}
 
 
-def _show_table(console: Console, rows: list[Row]) -> None:
+def _show_table(console: Console, rows: list[Row], settings: Settings) -> None:
     numbers = _numbers(rows)
     has_deadlines = any(row.task and row.task.deadline for row in rows)
-    # The times already show how long a task is, so its length is the column to lose.
-    has_length = not has_deadlines or console.width >= 95
+    # The times already show how long a task is, so its length is the first column to lose.
+    room = console.width - 62 - 18 * has_deadlines
+    has_rounds = any(row.block and row.block.work for row in rows) and room >= 13
+    has_length = room >= 9 + 13 * has_rounds
     table = Table(box=box.ROUNDED, header_style="bold", border_style="bright_black")
     table.add_column("#", justify="right", no_wrap=True)
     table.add_column("Time", no_wrap=True)
     if has_length:
         table.add_column("Length", justify="right", no_wrap=True)
+    if has_rounds:
+        table.add_column("Rounds", no_wrap=True)
     table.add_column("Task", min_width=8, overflow="fold")
     table.add_column("Priority", no_wrap=True)
     table.add_column("Load", no_wrap=True)
@@ -162,8 +185,12 @@ def _show_table(console: Console, rows: list[Row]) -> None:
         ]
         if has_length:
             cells.append(length(minutes) if minutes else "")
+        if has_rounds:
+            work = row.block.work if row.block else None
+            cells.append(rounds(work, settings.round_minutes) if work else "")
         cells.append(title)
-        cells += [_level(task, n, bright) if task else "" for n in ("priority", "demand")]
+        rated = task and task.kind == "task"
+        cells += [_level(task, n, bright) if rated else "" for n in ("priority", "demand")]
         if has_deadlines:
             due = task and task.deadline
             cells.append(f"{due:%a %-d %b} {short_time(due)}" if due else "")
@@ -177,7 +204,7 @@ def show_days(console, state: State, first: date, count: int, now: datetime, set
     parked = [
         t
         for t in state.tasks.values()
-        if t.status == "parked"
+        if t.status in ("parked", "waiting")
         and (not t.occurrence or first <= t.occurrence < first + timedelta(days=count))
     ]
     if parked:
@@ -198,7 +225,7 @@ def _when(blocks, today: date) -> str:
 
 def show_moves(console: Console, moved: list[Moved], now: datetime) -> None:
     for move in moved:
-        after = [b for b in move.after if not b.interrupted]
+        after = move.after
         title = escape(move.task.title)
         if move.task.status in ("cancelled", "skipped"):
             console.print(f"  {title} is off the calendar.")
@@ -212,13 +239,13 @@ def show_change(console: Console, verb: str, outcome: Outcome, now: datetime) ->
     task = outcome.task
     if task:
         title = f"[bold]{escape(task.title)}[/bold]"
-        blocks = [b for b in outcome.state.blocks_of(task.id, "planned") if not b.interrupted]
+        blocks = outcome.state.blocks_of(task.id, "planned")
         if task.kind == "reminder" and task.status == "active":
             due = task.fixed_start
             console.print(f"{verb} {title}: {day_name(due.date(), now.date())}, {due:%-I:%M %p}.")
         elif task.status == "active":
             console.print(f"{verb} {title}: {_when(blocks, now.date())}.")
-        elif task.status == "parked":
+        elif task.status in ("parked", "waiting"):
             console.print(f"{verb} {title}, without a slot for now.")
         else:
             console.print(f"{verb} {title}.")
@@ -227,6 +254,5 @@ def show_change(console: Console, verb: str, outcome: Outcome, now: datetime) ->
             if "splittable" in task.guesses:
                 facts.append(f"Can be split: {'Yes' if task.splittable else 'No'} ?")
             console.print("  " + "   ".join(facts))
-    show_moves(console, outcome.moved, now)
     for note in outcome.notes:
         console.print(f"  {escape(note)}")

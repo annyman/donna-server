@@ -16,20 +16,29 @@ LEVELS = {LOW: "low", MEDIUM: "medium", HIGH: "high"}
 class Task:
     id: int
     title: str
-    kind: str = "task"  # task | reminder
-    duration: int = 0  # minutes; 0 only for reminders
+    kind: str = "task"  # task | reminder | break
+    duration: int = 0  # minutes of work; 0 only for reminders
     priority: int = MEDIUM
     demand: int = MEDIUM
-    splittable: bool = True  # False means it is never split or interrupted
+    splittable: bool = True  # False means it is done in one go, without breaks
     fixed_start: datetime | None = None
     deadline: datetime | None = None
-    not_before: datetime | None = None  # where the user asked for it, e.g. "tomorrow morning"
+    not_before: datetime | None = None  # the day the user asked for
     not_after: datetime | None = None
-    max_chunk: int | None = None
-    status: str = "active"  # active | done | cancelled | skipped | parked
+    after: time | None = None  # the part of any day it may use, e.g. "only after 1 pm"
+    before: time | None = None
+    max_chunk: int | None = None  # longest part, in minutes of work
+    # active | done | cancelled | skipped
+    # waiting: there was no room, so it gets a slot as soon as there is
+    # parked: the user chose to leave it out
+    status: str = "active"
     misses: int = 0
-    use_slack: bool = False  # the user gave up protected free time for this task
-    late_ok: bool = False  # the user accepted finishing after the deadline
+    pool_since: date | None = None  # the first day it could have been done
+    urgent: bool = False
+    resume: bool = False  # it was interrupted, so it goes on next
+    wanted: datetime | None = None  # the time it had before something else took it
+    confirmed: bool = False  # the user said it was done, so it is never taken back
+    open: bool = False  # a break that lasts until the user is back
     guesses: list[str] = field(default_factory=list)
     series_id: int | None = None
     occurrence: date | None = None
@@ -45,6 +54,7 @@ class Series:
     start: time | None = None
     after: time | None = None
     before: time | None = None
+    max_chunk: int | None = None
     duration: int = 0
     priority: int = MEDIUM
     demand: int = MEDIUM
@@ -61,11 +71,24 @@ class Block:
     end: datetime
     state: str = "planned"  # planned | done | missed
     credit: int = 0  # minutes of the task this block got done, once it is over
-    interrupted: bool = False
+    work: int | None = None  # minutes of work, if short breaks make the block longer than that
+    interrupted: bool = False  # only in calendars from earlier versions
 
     @property
     def minutes(self) -> int:
         return minutes_between(self.start, self.end)
+
+    @property
+    def effort(self) -> int:
+        return self.minutes if self.work is None else self.work
+
+
+@dataclass
+class DayEnd:
+    """How late the user can work on one particular day."""
+
+    day: date
+    end: datetime
 
 
 @dataclass
@@ -73,6 +96,7 @@ class State:
     tasks: dict[int, Task] = field(default_factory=dict)
     series: dict[int, Series] = field(default_factory=dict)
     blocks: list[Block] = field(default_factory=list)
+    ends: dict[date, DayEnd] = field(default_factory=dict)
 
     def next_task_id(self) -> int:
         return max(self.tasks, default=0) + 1
@@ -89,7 +113,7 @@ class State:
 
     def unplanned(self, task: Task) -> int:
         """Minutes of the task that have no block yet."""
-        planned = sum(b.minutes for b in self.blocks_of(task.id, "planned"))
+        planned = sum(b.effort for b in self.blocks_of(task.id, "planned"))
         return self.remaining(task) - planned
 
 

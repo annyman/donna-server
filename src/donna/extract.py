@@ -33,7 +33,8 @@ Return {{"items": [...]}} with one object per separate task, event or reminder. 
 exactly these keys, with null for anything the sentence does not say:
 
 "title": short name in the person's words, without times, dates, durations or "remind me to"
-"date": "YYYY-MM-DD", the day it happens, or the first day of something that repeats
+"date": "YYYY-MM-DD", the day it happens, or the first day of something that repeats. Null if \
+they name no day
 "start_time": "HH:MM", an exact start, such as "at 6"
 "after_time": "HH:MM", earliest start. "Morning" is after 06:00 and before 12:00, "afternoon" is \
 12:00 to 17:00, "evening" is 17:00 to 22:00
@@ -47,6 +48,7 @@ exactly these keys, with null for anything the sentence does not say:
 "demand": "low", "medium" or "high", only if they say how hard or draining it is, or \
 what its load is
 "unbreakable": true if they say it must not be split or interrupted, false if they say it can be
+"max_part_minutes": whole number, the longest they want to do at a time, such as "max 1h at a time"
 "done_fraction": 0 to 1, how much of it they say they did
 "remaining_minutes": whole number, how much time they say is left
 "extra_minutes": whole number, how much longer they say they need
@@ -55,7 +57,8 @@ Example, if today were Monday 2026-03-02 and the sentence were "read from 5pm fo
 {{"items": [{{"title": "Read", "date": null, "start_time": "17:00", "after_time": null, \
 "before_time": null, "duration_minutes": 45, "deadline_date": null, "deadline_time": null, \
 "repeat_days": null, "repeat_until": null, "priority": null, "demand": null, "unbreakable": null, \
-"done_fraction": null, "remaining_minutes": null, "extra_minutes": null}}]}}
+"max_part_minutes": null, "done_fraction": null, "remaining_minutes": null, \
+"extra_minutes": null}}]}}
 
 The same thing on several days is always one object. In that example, "for the next 3 days, not \
 today" would add "date": "2026-03-03", "repeat_days": ["tue", "wed", "thu"] and \
@@ -107,6 +110,7 @@ class Item:
     priority: int | None = None
     demand: int | None = None
     unbreakable: bool | None = None
+    max_part_minutes: int | None = None
     done_fraction: float | None = None
     remaining_minutes: int | None = None
     extra_minutes: int | None = None
@@ -408,12 +412,13 @@ _READERS = {
     "priority": _read_level,
     "demand": _read_level,
     "unbreakable": _read_boolean,
+    "max_part_minutes": _read_minutes,
     "done_fraction": _read_fraction,
     "remaining_minutes": _read_minutes,
     "extra_minutes": _read_minutes,
 }
 # Safe to do without: clef-flash guesses these instead.
-_OPTIONAL = {"priority", "demand", "unbreakable"}
+_OPTIONAL = {"priority", "demand", "unbreakable", "max_part_minutes"}
 
 _DURATION = re.compile(
     r"^(?:(?P<h>\d+(?:\.\d+)?)\s*h[a-z]*)?\s*(?:and\s*)?"

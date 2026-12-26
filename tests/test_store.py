@@ -1,3 +1,6 @@
+import json
+import sqlite3
+
 import pytest
 
 from donna.calendar import refresh
@@ -83,3 +86,38 @@ def test_the_inbox_keeps_order_and_time(path, world):
     assert [(at, text) for _, at, text in items] == [(world.at(0), "one"), (world.at(1), "two")]
     store.remove_from_inbox(items[0][0])
     assert len(store.inbox()) == 1
+
+
+def test_a_calendar_from_before_the_pool_opens_and_can_undo(path):
+    """Version 1 had fewer columns, in its tables and in its undo history."""
+    task = {
+        "id": 1, "title": "Read", "kind": "task", "duration": 60, "priority": 2, "demand": 2,
+        "splittable": 1, "fixed_start": None, "deadline": None, "not_before": None,
+        "not_after": None, "max_chunk": None, "status": "active", "misses": 0, "use_slack": 0,
+        "late_ok": 0, "guesses": "[]", "series_id": None, "occurrence": None,
+    }  # fmt: skip
+    block = {
+        "task_id": 1, "start": "2026-12-28T09:00:00", "end": "2026-12-28T10:00:00",
+        "state": "planned", "credit": 0, "interrupted": 0,
+    }  # fmt: skip
+    path.parent.mkdir()
+    db = sqlite3.connect(path)
+    for name, row in (("tasks", task), ("blocks", block)):
+        db.execute(f"CREATE TABLE {name} ({', '.join(row)})")
+        db.execute(f"INSERT INTO {name} VALUES ({', '.join('?' * len(row))})", [*row.values()])
+    db.execute(
+        "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, state TEXT)"
+    )
+    old = json.dumps({"tasks": [task], "series": [], "blocks": [block]})
+    db.execute("INSERT INTO history (label, state) VALUES ('before', ?)", (old,))
+    db.execute("PRAGMA user_version = 1")
+    db.commit()
+    db.close()
+
+    store = Store(path)
+    state = store.load()
+    assert state.tasks[1] == Task(1, "Read", duration=60)
+    assert state.blocks[0].effort == 60
+    store.save(state, "change")
+    assert store.undo() == "change" and store.undo() == "before"
+    assert store.load() == state

@@ -12,9 +12,23 @@ from textwrap import shorten
 from rich.console import Console
 from rich.markup import escape
 
+from .asides import (
+    BACK,
+    HOURS,
+    LOST,
+    PAUSE,
+    Aside,
+    break_name,
+    find_length,
+    read_aside,
+    read_end,
+    read_lost_length,
+    read_since,
+)
 from .calendar import (
     Calendar,
     Change,
+    Moved,
     Outcome,
     Problem,
     moves_between,
@@ -26,10 +40,10 @@ from .calendar import (
 from .config import Settings
 from .decide import ALL_TODAY, MAX_ENTRIES, Clef, ClefError, Guess, TooLong, Traits
 from .extract import CloudError, Extractor, Item, Unreadable, parse_duration
-from .model import Series, State, Task, day_end
+from .model import Series, State, Task, day_end, day_start
 from .store import Store
 from .views import show_change, show_day, show_days, show_moves
-from .when import read_days
+from .when import names_today, read_days
 
 log = logging.getLogger(__name__)
 
@@ -133,6 +147,10 @@ class Donna:
         if plain in PLAIN:
             intent, view = PLAIN[plain]
             sure = True
+        elif aside := read_aside(sentence, self.now, self._closes()):
+            log.debug("read without a model: %s", aside)
+            self._aside(aside, sentence)
+            return
         else:
             with self._thinking():
                 route = self.clef.route(sentence)
@@ -140,6 +158,11 @@ class Donna:
             sure = self._is_sure(route.intent)
         log.debug("intent %s, view %s, sure %s", intent, view, sure)
 
+        if intent in (PAUSE, BACK, LOST, HOURS):
+            if not sure:
+                self.console.print(f"I took that as: {intent}?", style="dim")
+            self._aside(self._complete_aside(intent, sentence), sentence)
+            return
         if intent == "view":
             self._view(view, sentence, typed_at)
             return
@@ -173,7 +196,7 @@ class Donna:
             self.store.save(state)
         moved = [m for m in moves_between(before, state) if any(b.end > self.now for b in m.before)]
         # Blocks that simply finished aren't moves.
-        moved = [m for m in moved if [b for b in m.before if b.end > self.now] != m.after]
+        moved = [m for m in moved if m.changed_day]
         show_moves(self.console, moved, self.now)
         for note in notes:
             self.console.print(f"  {escape(note)}")
@@ -186,11 +209,28 @@ class Donna:
         if outcome is None:
             self.console.print("Nothing was changed.")
             return False
+        before = self.store.load()
         self.store.save(outcome.state, label=sentence)
         show_change(self.console, verb, outcome, self.now)
-        if outcome.moved:
-            self.console.print('  To take this back: donna "undo"', style="dim")
+        self._show_changed(before, outcome.state, outcome.moved, [outcome.task])
         return True
+
+    def _show_changed(
+        self, before: State, after: State, moved: list[Moved], subjects: list[Task | None]
+    ) -> None:
+        """What went to another day, then the new timetable."""
+        show_moves(self.console, [m for m in moved if m.changed_day], self.now)
+        if moved:
+            self.console.print('  To take this back: donna "undo"', style="dim")
+        today = self.now.date()
+        days = set()
+        for task in subjects:
+            blocks = after.blocks_of(task.id, "planned") if task else []
+            days |= {b.start.date() for b in blocks[:1]}
+        if _plan_of(before, today) != _plan_of(after, today):
+            days.add(today)
+        for day in sorted(days):
+            show_day(self.console, after, day, self.now, self.settings.on(after))
 
     # Viewing and undo
 
@@ -223,14 +263,15 @@ class Donna:
             first = today + timedelta(days=(WEEKDAYS.index(view) - today.weekday()) % 7)
         last = first + timedelta(days=count - 1)
         state = with_later_repeats(self._load(), first, last, self.now, self.settings)
-        show_days(self.console, state, first, count, self.now, self.settings)
+        show_days(self.console, state, first, count, self.now, self.settings.on(state))
 
     def _undo(self) -> None:
         label = self.store.undo()
         if label is None:
             raise Problem("There's nothing to undo.")
         self.console.print(f"Undid: [italic]{escape(label)}[/italic]")
-        show_day(self.console, self._load(), self.now.date(), self.now, self.settings)
+        state = self._load()
+        show_day(self.console, state, self.now.date(), self.now, self.settings.on(state))
 
     # Adding
 
@@ -239,15 +280,41 @@ class Donna:
             items = self.extractor.new_items(sentence, typed_at)
             # Ask about every item first, so a failure can't leave half a sentence added and saved.
             traits = [self.clef.traits(item.title, sentence) for item in items]
+        calendar = self._calendar()
+        original = calendar.original
+        added, notes = [], []
         for position, item in enumerate(items):
             try:
-                self._add_item(item, traits[position], sentence, typed_at)
+                outcome = self._add_item(calendar, item, traits[position], sentence, typed_at)
             except (Problem, CloudError) as problem:
-                if isinstance(problem, CloudError) and len(items) == 1:
+                if len(items) == 1:
                     raise
                 self.console.print(f"{escape(item.title)} was not added: {escape(str(problem))}")
+                continue
+            if outcome:
+                added.append(outcome.task.id)
+                notes += [note for note in outcome.notes if note not in notes]
+                calendar = Calendar(outcome.state, self.now, self.settings, self.asker)
+        if not added:
+            return
 
-    def _add_item(self, item: Item, traits: Traits, sentence: str, typed_at: datetime) -> None:
+        # One sentence is one change, however many tasks it holds.
+        state = calendar.original
+        self.store.save(state, label=sentence)
+        for task_id in added:
+            task = state.tasks[task_id]
+            verb = "Added repeating" if task.series_id else "Added"
+            show_change(self.console, verb, Outcome(state, task), self.now)
+            if task.series_id:
+                self.console.print(f"  On {self._days(state, state.series[task.series_id])}.")
+        for note in notes:
+            self.console.print(f"  {escape(note)}")
+        moved = moves_between(original, state)
+        self._show_changed(original, state, moved, [state.tasks[i] for i in added])
+
+    def _add_item(
+        self, calendar: Calendar, item: Item, traits: Traits, sentence: str, typed_at: datetime
+    ) -> Outcome | None:
         guesses = []
 
         def settle(name: str, stated, guess: Guess):
@@ -267,23 +334,24 @@ class Donna:
             guesses.clear()
             if not self._ask_when(item, typed_at):
                 self.console.print(f"{escape(item.title)} was not added, as it has no time.")
-                return
+                return None
         else:
             stated = None if item.unbreakable is None else not item.unbreakable
+            if item.max_part_minutes:
+                stated = True
             values["demand"] = settle("demand", item.demand, traits.demand)
             values["splittable"] = settle("splittable", stated, traits.splittable)
+            values["max_chunk"] = item.max_part_minutes
             values["duration"] = item.duration_minutes or self._ask_duration(item.title)
             if not values["duration"]:
                 self.console.print(f"{escape(item.title)} was not added, as it has no duration.")
-                return
+                return None
 
-        calendar = self._calendar()
         if item.repeat_days:
-            first = item.date or typed_at.date()
             series = Series(
                 0,
                 days=item.repeat_days,
-                start_date=first,
+                start_date=item.date or typed_at.date(),
                 until=item.repeat_until,
                 start=item.start_time,
                 after=item.after_time,
@@ -291,13 +359,16 @@ class Donna:
                 **values,
             )
             outcome = calendar.add_series(series)
-            if self._finish("Added repeating", outcome, sentence):
-                self.console.print(f"  On {self._days(outcome.state, series)}.")
-            return
-        task = Task(0, deadline=self._deadline(item), **values)
-        self._set_time(task, item, typed_at)
-        urgent = bool(traits.urgent.value) and not task.fixed_start
-        self._finish("Added", calendar.add(task, urgent=urgent), sentence)
+        else:
+            if item.date == typed_at.date() and not names_today(sentence, item.date):
+                item.date = None  # the model filled it in, so the task may overflow
+            task = Task(0, deadline=self._deadline(item), **values)
+            self._set_time(task, item, typed_at)
+            urgent = bool(traits.urgent.value) and not task.fixed_start
+            outcome = calendar.add(task, urgent=urgent)
+        if outcome is None:
+            self.console.print(f"{escape(item.title)} was not added. Nothing was changed.")
+        return outcome
 
     def _days(self, state: State, series: Series) -> str:
         """The days a repeat really landed on, so a misread sentence is easy to spot."""
@@ -358,14 +429,76 @@ class Donna:
             task.fixed_start = datetime.combine(day, item.start_time)
             if not item.date and task.fixed_start < typed_at:
                 task.fixed_start += timedelta(days=1)
-        elif item.date or item.after_time or item.before_time:
-            day = item.date or typed_at.date()
-            task.not_before = datetime.combine(day, item.after_time or time())
-            task.not_after = (
-                datetime.combine(day, item.before_time) if item.before_time else day_end(day)
-            )
-            if task.not_after <= self.now:
+            return
+        task.after, task.before = item.after_time, item.before_time
+        if item.date:
+            task.not_before, task.not_after = day_start(item.date), day_end(item.date)
+            closes = task.not_after
+            if item.before_time:
+                closes = datetime.combine(item.date, item.before_time)
+            if closes <= self.now:
                 raise Problem("that time has already passed.")
+
+    # What is happening right now
+
+    def _closes(self) -> datetime:
+        today = self.now.date()
+        return self.settings.on(self.store.load()).end_of_hours(today)
+
+    def _complete_aside(self, kind: str, sentence: str) -> Aside:
+        """Fill in the details of a remark that clef-flash understood."""
+        aside = Aside(kind)
+        if kind == PAUSE:
+            aside.title, aside.minutes = break_name(sentence), find_length(sentence)
+        elif kind == LOST:
+            aside.since = read_since(sentence, self.now) or read_lost_length(sentence, self.now)
+            if not aside.since:
+                answer = self.asker.ask("Since when?")
+                aside.since = read_since(f"since {answer}", self.now) if answer else None
+        elif kind == HOURS:
+            aside.end = read_end(sentence, self.now, self._closes())
+        return aside
+
+    def _aside(self, aside: Aside, sentence: str) -> None:
+        calendar = self._calendar()
+        if aside.kind == PAUSE:
+            if not aside.minutes:
+                answer = self.asker.ask(
+                    "How long for? Press Enter if you don't know, then say \"i'm back\" later."
+                )
+                aside.minutes = parse_duration(answer or "")
+            outcome = calendar.pause(aside.title, aside.minutes)
+            if aside.minutes:
+                until = self.now + timedelta(minutes=aside.minutes)
+                self.console.print(f"{aside.title} until {until:%-I:%M %p}. The rest moves back.")
+            else:
+                self.console.print(f'{aside.title}. Everything waits until you say "i\'m back".')
+            outcome.task = None
+        elif aside.kind == BACK:
+            outcome = calendar.back()
+            self.console.print("Welcome back. Here's the plan from now:")
+        elif aside.kind == LOST:
+            if not aside.since:
+                raise Problem('I couldn\'t tell since when. Try "i did nothing since 3".')
+            kept = None
+            if aside.kept:
+                tasks = [
+                    t
+                    for t in recent(calendar.state, self.now)
+                    if any(b.end > aside.since for b in calendar.state.blocks_of(t.id))
+                ]
+                kept = self._find(aside.kept, tasks, calendar.state)
+            outcome = calendar.lose_time(aside.since, kept)
+            self.console.print("No problem. Here's the plan from now:")
+        else:
+            if not aside.end:
+                raise Problem('I couldn\'t tell until when. Try "i can work till 11 today".')
+            outcome = calendar.work_until(aside.end)
+            day = (aside.end - timedelta(minutes=1)).date()
+            name = "Today" if day == self.now.date() else f"{day:%A}"
+            end = "midnight" if aside.end.time() == time() else f"{aside.end:%-I:%M %p}"
+            self.console.print(f"{name} now runs until {end}.")
+        self._finish("", outcome, sentence)
 
     # Changing and reporting
 
@@ -407,7 +540,14 @@ class Donna:
 
     def _change(self, sentence: str, typed_at: datetime, whole_series: bool) -> None:
         calendar = self._calendar()
-        task = self._find(sentence, upcoming(calendar.state, self.now), calendar.state)
+        just_over = [
+            t
+            for t in recent(calendar.state, self.now)
+            if t.status == "done"
+            and calendar.state.blocks_of(t.id)[-1].end >= self.now - timedelta(hours=1)
+        ]
+        tasks = upcoming(calendar.state, self.now) + just_over
+        task = self._find(sentence, tasks, calendar.state)
         with self._thinking():
             item = self.extractor.changes(sentence, typed_at)
         change = Change(
@@ -422,6 +562,7 @@ class Donna:
             priority=item.priority,
             demand=item.demand,
             splittable=None if item.unbreakable is None else not item.unbreakable,
+            max_part=item.max_part_minutes,
             days=item.repeat_days,
             until=item.repeat_until,
         )
@@ -469,7 +610,7 @@ class Donna:
             fraction = item.done_fraction or 0.0
             remaining = item.remaining_minutes or item.extra_minutes
         outcome = calendar.missed(found.id, fraction, remaining)
-        verb = "No problem. Skipped" if found.series_id else "No problem. New slot for"
+        verb = "No problem. Skipped" if found.series_id else "No problem. Back in the plan:"
         if outcome and outcome.task.status in ("done", "cancelled"):
             verb = "Finished" if outcome.task.status == "done" else "Dropped"
         self._finish(verb, outcome, sentence)
@@ -490,6 +631,15 @@ class Donna:
         outcome = Outcome(calendar.state, None, moves_between(original, calendar.state), notes)
         self.console.print("No problem. Here's the new plan:")
         self._finish("", outcome, sentence)
+
+
+def _plan_of(state: State, day: date) -> list[tuple]:
+    """The day's blocks, to tell whether its timetable changed."""
+    return sorted(
+        (b.start, b.end, state.tasks[b.task_id].title)
+        for b in state.blocks
+        if b.state != "missed" and b.start.date() == day
+    )
 
 
 def _started_on(state: State, tasks: list[Task], day: date) -> list[Task]:

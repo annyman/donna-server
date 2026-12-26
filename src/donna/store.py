@@ -5,17 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from dataclasses import asdict, fields
+from dataclasses import MISSING, asdict, fields
 from datetime import date, datetime, time
 from pathlib import Path
 
-from .model import Block, Series, State, Task
+from .model import Block, DayEnd, Series, State, Task
 
 log = logging.getLogger(__name__)
 
 UNDO_DEPTH = 50
-SCHEMA_VERSION = 1
-_KINDS = {"tasks": Task, "series": Series, "blocks": Block}
+SCHEMA_VERSION = 2
+_KINDS = {"tasks": Task, "series": Series, "blocks": Block, "ends": DayEnd}
 _TYPES = {"datetime": datetime, "date": date, "time": time}
 
 
@@ -38,10 +38,13 @@ def _encode(value):
 def _decode(cls, row: dict):
     values = {}
     for f in fields(cls):
+        if f.name not in row:
+            continue  # saved by an earlier version, so the default applies
         value = row[f.name]
         base = f.type.split(" ")[0]
         if value is None:
-            pass
+            if f.default not in (None, MISSING):
+                continue
         elif base in _TYPES:
             value = _TYPES[base].fromisoformat(value)
         elif base.startswith("list") and isinstance(value, str):
@@ -57,6 +60,7 @@ def _rows(state: State) -> dict[str, list[dict]]:
         "tasks": state.tasks.values(),
         "series": state.series.values(),
         "blocks": state.blocks,
+        "ends": state.ends.values(),
     }
     return {
         name: [{k: _encode(v) for k, v in asdict(item).items()} for item in group]
@@ -65,8 +69,12 @@ def _rows(state: State) -> dict[str, list[dict]]:
 
 
 def _state(rows: dict[str, list[dict]]) -> State:
-    tasks, series, blocks = ([_decode(_KINDS[n], r) for r in rows[n]] for n in _KINDS)
-    return State({t.id: t for t in tasks}, {s.id: s for s in series}, blocks)
+    tasks, series, blocks, ends = (
+        [_decode(cls, row) for row in rows.get(name, [])] for name, cls in _KINDS.items()
+    )
+    return State(
+        {t.id: t for t in tasks}, {s.id: s for s in series}, blocks, {e.day: e for e in ends}
+    )
 
 
 class Store:
@@ -86,6 +94,10 @@ class Store:
             for name, cls in _KINDS.items():
                 columns = ", ".join(f'"{c}"' for c in _columns(cls))
                 self.db.execute(f"CREATE TABLE IF NOT EXISTS {name} ({columns})")
+                there = {row["name"] for row in self.db.execute(f"PRAGMA table_info({name})")}
+                for column in _columns(cls):
+                    if column not in there:
+                        self.db.execute(f'ALTER TABLE {name} ADD COLUMN "{column}"')
             self.db.execute("CREATE TABLE IF NOT EXISTS meta (version INTEGER NOT NULL)")
             self.db.execute("INSERT INTO meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM meta)")
             self.db.execute(
@@ -152,7 +164,7 @@ class Store:
             row = self.db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 1").fetchone()
             if row is None:
                 return None
-            self._write(json.loads(row["state"]))
+            self._write(_rows(_state(json.loads(row["state"]))))
             self.db.execute("DELETE FROM history WHERE id = ?", (row["id"],))
         return row["label"]
 

@@ -1,15 +1,15 @@
-# Copy to ~/.config/donna/config.toml. Every setting is optional.
-slack_percent = 30       # share of each day's free time that stays unplanned
-gap_minutes = 10         # space between tasks
-recovery_minutes = 30    # shortest break between two demanding tasks
-min_chunk_minutes = 25   # a split task never gets a piece shorter than this
-freeze_minutes = 120     # leave tasks starting this soon alone
-confidence = 0.7         # below this, a guess is marked with "?"
+# Copy to ~/.config/donna/config.toml, then take the # off anything you want to change.
 
-# When Donna may plan things. Days you leave out keep 09:00-21:00.
-# Use [] for a day with no planning.
-# Write these in 24-hour time.
+# round_minutes = 20           # work this long, then take a short break
+# rest_minutes = 5             # the short break
+# break_minutes = 15           # break between tasks, or between parts of one
+# recovery_minutes = 30        # break between two demanding tasks
+# longest_part_minutes = 120   # a longer task is split into parts
+# shortest_part_minutes = 40   # a split never leaves a part shorter than this
+# settled_minutes = 30         # a task starting this soon stays where it is
+# confidence = 0.7             # below this, a guess is marked with "?"
+
+# When Donna may plan things. Days you leave out are 09:00-21:00. Write these in 24-hour time.
 [hours]
-mon = [["09:00", "21:00"]]
-sat = [["10:00", "13:00"], ["15:00", "20:00"]]
-sun = []
+# sat = [["10:00", "13:00"], ["15:00", "20:00"]]   # a day with a gap in it
+# sun = []                                         # a day with no planning
