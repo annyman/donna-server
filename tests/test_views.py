@@ -32,10 +32,50 @@ def test_each_task_has_a_row_with_its_own_priority_and_load(world, lines):
     assert row[1:] == ["11:10 AM - 11:40 AM", "30 min", "Tidy", "Low", "Low"]
 
 
-def test_longer_blocks_are_taller(world, lines):
-    world.add("Long", 180)
-    world.add("Short", 30)
-    assert sum("█" in line for line in lines()) == 3 + 1
+def timeline(output):
+    """The lines below the table."""
+    return output[next(i for i, line in enumerate(output) if line.startswith("╰")) + 2 :]
+
+
+def test_the_timeline_follows_the_table(world, lines):
+    world.add("Physics", 120)
+    world.add("Dentist", 60, fixed_start=world.at(0, 15))
+    now, top, middle, _, ticks, axis, labels, *_ = timeline(lines())
+    assert "now" in now
+    assert "Physics" in middle and "Dentist" in middle and "free" in middle
+    assert axis.endswith("▶")
+    assert [word for word in labels.split()] == ["9am", "11am", "3pm", "4pm", "9pm"]
+    first, second = (len(part) for part in top.split())
+    assert first == pytest.approx(2 * second, abs=1)  # to scale
+    assert ticks.index("│") == top.index("░")
+
+
+def test_a_narrow_block_shows_its_number_instead(world, lines):
+    world.add("Physics", 120)
+    world.add("Ring the bank", 15)
+    middle = timeline(lines(width=80))[2]
+    assert "Ring" not in middle and "2" in middle
+
+
+def test_blocks_are_coloured_like_their_table_row(world):
+    world.add("Physics", 120)
+    console = Console(file=io.StringIO(), width=110, force_terminal=True, color_system="truecolor")
+    show_day(console, world.state, world.now.date(), world.now, world.settings)
+    out = console.file.getvalue()
+    assert "38;2;143;176;238" in out  # the name in the table
+    assert sum("48;2;143;176;238" in line for line in out.splitlines()) == 3  # its block
+    assert "░" not in out
+
+
+def test_the_timeline_copes_with_awkward_days(world, lines):
+    world.add("गणित का अभ्यास और 数学 🎓", 45)
+    world.add("Party", 180, fixed_start=world.at(0, 22, 30))
+    world.add("Early", 5, fixed_start=world.at(0, 9))
+    for width in (40, 60, 80, 200):
+        for day in (0, 1):
+            console = Console(file=io.StringIO(), width=width)
+            show_day(console, world.state, world.at(day).date(), world.now, world.settings)
+            assert "▶" in console.file.getvalue()
 
 
 def test_the_deadline_column_appears_only_when_needed(world, lines):
@@ -49,8 +89,9 @@ def test_a_day_fits_a_normal_terminal(world, lines):
     world.add("A fairly long task name that needs to wrap somewhere", deadline=world.at(1, 21))
     table = lines(width=80)
     assert table[2].endswith("╮")  # nothing was cut off at the edge
+    assert all(len(line) <= 80 for line in timeline(table))
     row = next(cells(line) for line in table if "9:00 AM - 10:00 AM" in line)
-    assert row[-3:] == ["Medium", "Medium", "Tue 29 Dec"]
+    assert row[-3:] == ["Medium", "Medium", "Tue 29 Dec 9pm"]
 
 
 def test_task_names_cannot_break_the_layout(world, lines):
