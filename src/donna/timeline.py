@@ -69,6 +69,13 @@ class _Row:
     def edge(self, column: int) -> str | None:
         return self.edges.get(column)
 
+    def mark(self, column: int, character: str, style: str) -> None:
+        """Draw over a blank or filled column, but not over a letter or a block's edge."""
+        text, under = self.cells[column]
+        if text in (" ", "░"):
+            background = under[under.index("on ") :] if "on " in under else ""
+            self.cells[column] = (character, f"{style} {background}".strip())
+
     def is_free(self, start: int, end: int) -> bool:
         return all(text == " " for text, _ in self.cells[max(start, 0) : end])
 
@@ -164,11 +171,13 @@ def show_timeline(
                 placed.add(moment)
 
     if now and opens <= now <= closes:
+        # A line from the word down to the time line, so there's no doubt which moment it marks.
         at = column(now)
-        marker = _Row(width)
-        text, left = ("now ▼", at - 4) if at >= 4 else ("▼ now", at)
-        marker.write(left, text, "bold red")
-        console.print(marker.text())
+        console.print(Text(" " * (MARGIN + at - 1) + "now", "bold red", no_wrap=True))
+        for row in blocks:
+            row.mark(at, "│", "red")
+        ticks.write(at, "│", "bold red")
+        axis.write(at, "┿" if at else "┝", "bold red")
     for row in [*blocks, ticks, axis, *labels]:
         line = row.text()
         if line.plain.strip() or row in blocks:

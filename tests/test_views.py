@@ -1,4 +1,5 @@
 import io
+from datetime import time
 
 import pytest
 from rich.console import Console
@@ -66,7 +67,7 @@ def test_an_empty_morning_is_left_out(world, lines):
     now, _, middle, _, _, _, labels, *_ = timeline(lines())
     assert labels.split() == ["6pm", "7pm", "8pm", "9pm"]
     assert "Exercise" in middle
-    assert now.index("▼") < middle.index("▐")
+    assert now.index("now") < middle.index("▐")
 
 
 def test_a_morning_with_tasks_is_kept(world, lines):
@@ -78,7 +79,21 @@ def test_a_morning_with_tasks_is_kept(world, lines):
 def test_now_is_shown_even_after_hours(world, lines):
     world.add("Run", 60, fixed_start=world.at(0, 19))
     world.now = world.at(0, 22, 30)
-    assert "now ▼" in timeline(lines())[0]
+    assert "now" in timeline(lines())[0]
+
+
+@pytest.mark.parametrize("width", [60, 80, 118])
+@pytest.mark.parametrize("minutes_in", [0, 1, 40, 57, 60, 90, 119])
+def test_the_now_line_is_at_the_right_place(world, lines, width, minutes_in):
+    world.add("Exercise", 60, fixed_start=world.at(0, 19))
+    world.add("Stretch", 60, fixed_start=world.at(0, 18))
+    world.settings.hours[0] = [(time(9), time(20))]
+    world.now = world.at(0, 18, minutes_in)
+    word, *_, ticks, axis, labels = timeline(lines(width))[:7]
+    at = word.index("now") + 1  # the middle of the word
+    first, last = axis.index("┝"), axis.rindex("┿")
+    assert at == pytest.approx(first + (last - first) * minutes_in / 120, abs=0.5)
+    assert ticks[at] == "│" and axis[at] in "┝┿"
 
 
 def test_a_narrow_block_shows_its_number_instead(world, lines):
