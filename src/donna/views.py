@@ -12,6 +12,7 @@ from rich.table import Table
 from .calendar import Moved, Outcome
 from .config import Settings
 from .model import LEVELS, State, Task, day_end, day_start, minutes_between
+from .scheduler import round_up
 
 SHORTEST_FREE = 15  # shorter gaps are just the space between tasks
 
@@ -65,7 +66,7 @@ def day_rows(state: State, day: date, now: datetime, settings: Settings) -> list
 
     busy = sorted((r.start, r.end) for r in rows)
     for start, end in settings.windows(day):
-        cursor = max(start, now) if day == now.date() else start
+        cursor = round_up(max(start, now)) if day == now.date() else start
         for busy_start, busy_end in [*busy, (end, end)]:
             gap_end = min(busy_start, end)
             if day >= now.date() and minutes_between(cursor, gap_end) >= SHORTEST_FREE:

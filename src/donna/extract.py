@@ -135,15 +135,24 @@ class Extractor:
         except httpx.HTTPError:
             raise CloudError("I can't reach the cloud model.") from None
         if reply.status_code in (401, 403):
-            raise CloudError("The cloud model rejected your key. Check DONNA_LLM_API_KEY.")
+            raise CloudError(f"The cloud model refused your key.{_reason(reply)}")
         if reply.status_code == 402:
-            raise CloudError("Your cloud model credits have run out.")
+            model = self.credentials.llm_model
+            raise CloudError(f"Your key can't pay for the model {model}.{_reason(reply)}")
         if reply.is_error:
-            raise CloudError(f"The cloud model returned error {reply.status_code}.")
+            raise CloudError(f"The cloud model gave error {reply.status_code}.{_reason(reply)}")
         try:
             return reply.json()["choices"][0]["message"]["content"] or ""
         except (ValueError, KeyError, IndexError, TypeError):
             raise CloudError("The cloud model sent something that isn't a chat reply.") from None
+
+
+def _reason(reply: httpx.Response) -> str:
+    """The provider's own explanation, which is usually more exact than the status code."""
+    try:
+        return f" It said: {reply.json()['error']['message'][:400]}"
+    except (ValueError, KeyError, TypeError):
+        return ""
 
 
 def parse_items(reply: str) -> list[Item]:

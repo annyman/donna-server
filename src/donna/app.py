@@ -59,7 +59,7 @@ class Donna:
 
     def run(self, sentence: str) -> bool:
         """Handle one sentence, then any that were waiting. False if it couldn't be done."""
-        waiting = self.store.inbox()
+        waiting = [item for item in self.store.inbox() if not self._is_repeat(item, sentence)]
         ok, saved = self._attempt(sentence, self.now)
         if saved:
             self.store.add_to_inbox(sentence, self.now)
@@ -67,6 +67,14 @@ class Donna:
         elif waiting:
             self._work_through(waiting)
         return ok
+
+    def _is_repeat(self, item: tuple[int, datetime, str], sentence: str) -> bool:
+        """Typing a saved sentence again replaces it, so it isn't added twice."""
+        item_id, typed_at, saved = item
+        if typed_at.date() != self.now.date() or saved.casefold() != sentence.casefold():
+            return False
+        self.store.remove_from_inbox(item_id)
+        return True
 
     def _attempt(self, sentence: str, typed_at: datetime) -> tuple[bool, bool]:
         """Returns (it worked, it should be saved for later)."""
@@ -81,6 +89,13 @@ class Donna:
         return True, False
 
     def _work_through(self, waiting: list[tuple[int, datetime, str]]) -> None:
+        # The same sentence saved twice on one day is one request.
+        latest = {(at.date(), text.casefold()): item_id for item_id, at, text in waiting}
+        for item_id, _, _ in waiting:
+            if item_id not in latest.values():
+                self.store.remove_from_inbox(item_id)
+        waiting = [item for item in waiting if item[0] in latest.values()]
+
         for position, (item_id, typed_at, sentence) in enumerate(waiting):
             self.console.print(
                 f"\nSaved {typed_at:%a %-I:%M %p}: [italic]{escape(sentence)}[/italic]"
@@ -100,7 +115,8 @@ class Donna:
             intent, view = PLAIN[plain]
             sure = True
         else:
-            route = self.clef.route(sentence)
+            with self._thinking():
+                route = self.clef.route(sentence)
             intent, view = route.intent.value, route.view.value
             sure = self._is_sure(route.intent)
 
@@ -121,6 +137,9 @@ class Donna:
             {"change": self._change, "cancel": self._cancel, "done": self._done}[intent](
                 sentence, typed_at, whole_series
             )
+
+    def _thinking(self):
+        return self.console.status("Thinking...")
 
     def _is_sure(self, guess: Guess) -> bool:
         return guess.confidence >= self.settings.confidence
@@ -168,7 +187,8 @@ class Donna:
         elif view in WEEKDAYS:
             first = today + timedelta(days=(WEEKDAYS.index(view) - today.weekday()) % 7)
         elif view == "other":
-            item = self.extractor.changes(sentence, typed_at)
+            with self._thinking():
+                item = self.extractor.changes(sentence, typed_at)
             if not item.date:
                 raise Problem("I couldn't tell which day you meant.")
             first = item.date
@@ -184,9 +204,10 @@ class Donna:
     # Adding
 
     def _add(self, sentence: str, typed_at: datetime) -> None:
-        items = self.extractor.new_items(sentence, typed_at)
-        # Ask about every item first, so a failure can't leave half a sentence added and saved.
-        traits = [self.clef.traits(item.title, sentence) for item in items]
+        with self._thinking():
+            items = self.extractor.new_items(sentence, typed_at)
+            # Ask about every item first, so a failure can't leave half a sentence added and saved.
+            traits = [self.clef.traits(item.title, sentence) for item in items]
         for position, item in enumerate(items):
             try:
                 self._add_item(item, traits[position], sentence, typed_at)
@@ -263,7 +284,8 @@ class Donna:
             answer = self.asker.ask(f"When should I remind you about {item.title}{day}?")
             if not answer:
                 return False
-            found = self.extractor.changes(f"Remind me {answer}", self.now)
+            with self._thinking():
+                found = self.extractor.changes(f"Remind me {answer}", self.now)
             item.start_time = found.start_time
             item.date = found.date or item.date
             item.repeat_days = item.repeat_days or found.repeat_days
@@ -315,7 +337,8 @@ class Donna:
         shortlist = {
             f"entry_{task.id}": self._describe(task, state) for _, task in ranked[:MAX_ENTRIES]
         }
-        guess = self.clef.which(sentence, shortlist, allow_all_today=all_today)
+        with self._thinking():
+            guess = self.clef.which(sentence, shortlist, allow_all_today=all_today)
         if guess.value is None:
             raise Problem("I couldn't find that on the calendar. Try using its exact name.")
         if guess.value == ALL_TODAY:
@@ -337,7 +360,8 @@ class Donna:
     def _change(self, sentence: str, typed_at: datetime, whole_series: bool) -> None:
         calendar = self._calendar()
         task = self._find(sentence, upcoming(calendar.state, self.now), calendar.state)
-        item = self.extractor.changes(sentence, typed_at)
+        with self._thinking():
+            item = self.extractor.changes(sentence, typed_at)
         change = Change(
             title=item.title,
             day=item.date,
@@ -392,7 +416,8 @@ class Donna:
             return
         fraction, remaining = 0.0, None
         if partly:
-            item = self.extractor.changes(sentence, typed_at)
+            with self._thinking():
+                item = self.extractor.changes(sentence, typed_at)
             fraction = item.done_fraction or 0.0
             remaining = item.remaining_minutes or item.extra_minutes
         outcome = calendar.missed(found.id, fraction, remaining)

@@ -83,6 +83,9 @@ class Rig:
         body = json.loads(request.content)
         self.cloud_requests.append(body)
         content = self.items if isinstance(self.items, str) else json.dumps({"items": self.items})
+        if self.cloud_status >= 400:
+            error = {"code": "NOPE", "message": "The provider's own reason."}
+            return httpx.Response(self.cloud_status, json={"success": False, "error": error})
         return httpx.Response(
             self.cloud_status, json={"choices": [{"message": {"content": content}}]}
         )
@@ -254,11 +257,33 @@ def test_saved_sentences_wait_until_things_work(rig):
 
 
 @pytest.mark.parametrize(
-    "status, words", [(401, "rejected your key"), (402, "credits"), (500, "500")]
+    "status, words",
+    [(401, "refused your key"), (402, "can't pay for the model small"), (500, "500")],
 )
 def test_cloud_errors_are_explained(rig, status, words):
     rig.cloud_status = status
-    assert words in rig.say("read", [READ])
+    out = rig.say("read", [READ])
+    assert words in out
+    assert "The provider's own reason." in out
+
+
+def test_typing_a_saved_sentence_again_adds_it_once(rig):
+    rig.cloud_status = None
+    rig.say("read", [READ])
+    rig.say("read", [READ])
+    assert len(rig.store.inbox()) == 1
+    rig.cloud_status = 200
+    rig.say("Read", [READ])
+    assert len(rig.store.load().tasks) == 1
+    assert rig.store.inbox() == []
+
+
+def test_two_copies_already_saved_are_added_once(rig):
+    rig.store.add_to_inbox("read", rig.now)
+    rig.store.add_to_inbox("read", rig.now)
+    rig.items = [READ]
+    rig.say("today")
+    assert len(rig.store.load().tasks) == 1
 
 
 def test_a_bad_answer_is_retried_then_reported(rig):

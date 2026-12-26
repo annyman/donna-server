@@ -120,7 +120,7 @@ def load_credentials() -> Credentials:
     return Credentials(
         llm_key=env("DONNA_LLM_API_KEY") or "",
         llm_url=(env("DONNA_LLM_BASE_URL") or "https://gen.pollinations.ai/v1").rstrip("/"),
-        llm_model=env("DONNA_LLM_MODEL") or "openai-fast",
+        llm_model=env("DONNA_LLM_MODEL") or "gpt-5.4-nano",
         ollama_url=(env("DONNA_OLLAMA_URL") or "http://localhost:11434").rstrip("/"),
         clef_model=env("DONNA_CLEF_MODEL") or "clef-flash",
     )
