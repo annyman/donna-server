@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from dataclasses import asdict, fields
 from datetime import date, datetime, time
 from pathlib import Path
 
 from .model import Block, Series, State, Task
+
+log = logging.getLogger(__name__)
 
 UNDO_DEPTH = 50
 SCHEMA_VERSION = 1
@@ -139,6 +142,9 @@ class Store:
                 )
             self._write(_rows(state))
         self.version += 1
+        log.debug(
+            "saved %d tasks and %d blocks, undo as %r", len(state.tasks), len(state.blocks), label
+        )
 
     def undo(self) -> str | None:
         """Restore the calendar from before the last change and return that change's label."""

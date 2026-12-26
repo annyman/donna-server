@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 
 from rich.console import Console
+from rich.logging import RichHandler
 from rich.markup import escape
 
 from .app import Donna
@@ -12,6 +14,8 @@ from .config import ConfigError, database_path, load_credentials, load_settings
 from .decide import Clef
 from .extract import Extractor
 from .store import ConflictError, Store
+
+log = logging.getLogger(__name__)
 
 HELP = """\
 Tell Donna what you want in your own words:
@@ -24,7 +28,12 @@ Tell Donna what you want in your own words:
   donna "what's on thursday?"
   donna "undo"
 
-On its own, donna shows today."""
+On its own, donna shows today.
+
+Add --dev first to see what each model was asked and answered, and full errors:
+
+  donna --dev "study physics 2h by friday"
+"""
 
 
 class Terminal:
@@ -54,27 +63,59 @@ class Terminal:
         return None
 
 
+def show_logs(console: Console) -> None:
+    """Print every step. The key travels only in a header, which is never logged."""
+    handler = RichHandler(console=console, show_path=False, log_time_format="%H:%M:%S")
+    logger = logging.getLogger("donna")
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+
+
 def main() -> None:
     words = sys.argv[1:]
+    dev = words[:1] == ["--dev"]
+    if dev:
+        words = words[1:]
     if words in (["--help"], ["-h"]):
         print(HELP)
         return
     console = Console(highlight=False)
+    if dev:
+        show_logs(console)
     try:
-        credentials = load_credentials()
-        donna = Donna(
-            Store(database_path()),
-            load_settings(),
-            Clef(credentials),
-            Extractor(credentials),
-            console,
-            Terminal(console),
-        )
-        ok = donna.run(" ".join(words))
+        ok = start(console).run(" ".join(words))
     except (ConfigError, ConflictError) as error:
+        log.debug("stopped", exc_info=True)
         console.print(escape(str(error)))
         sys.exit(1)
     except KeyboardInterrupt:
         console.print("\nStopped. Nothing was changed.")
         sys.exit(130)
+    except Exception as error:
+        log.debug("unexpected error", exc_info=True)
+        console.print(f"Something went wrong in Donna: {escape(repr(error))}")
+        if not dev:
+            console.print("Run the same thing with --dev after donna to see the details.")
+        sys.exit(1)
     sys.exit(0 if ok else 1)
+
+
+def start(console: Console) -> Donna:
+    credentials = load_credentials()
+    settings = load_settings()
+    log.debug(
+        "cloud model %s at %s, key %s",
+        credentials.llm_model,
+        credentials.llm_url,
+        "set" if credentials.llm_key else "missing",
+    )
+    log.debug("local model %s at %s", credentials.clef_model, credentials.ollama_url)
+    log.debug("calendar %s, settings %s", database_path(), settings)
+    return Donna(
+        Store(database_path()),
+        settings,
+        Clef(credentials),
+        Extractor(credentials),
+        console,
+        Terminal(console),
+    )

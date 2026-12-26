@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
 from datetime import date, datetime, time, timedelta
 from difflib import SequenceMatcher
@@ -18,6 +19,8 @@ from .extract import CloudError, Extractor, Item, Unreadable, parse_duration
 from .model import Series, State, Task, day_end
 from .store import Store
 from .views import show_change, show_day, show_days, show_moves
+
+log = logging.getLogger(__name__)
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 # Common requests answered without asking any model, so they work even if Ollama is off.
@@ -81,9 +84,11 @@ class Donna:
         try:
             self._handle(sentence, typed_at)
         except (Problem, Unreadable, TooLong) as problem:
+            log.debug("gave up on %r", sentence, exc_info=True)
             self.console.print(escape(str(problem)))
             return False, False
         except (CloudError, ClefError) as problem:
+            log.debug("stopped on %r", sentence, exc_info=True)
             self.console.print(escape(str(problem)))
             return False, not sentence.rstrip().endswith("?")
         return True, False
@@ -100,12 +105,14 @@ class Donna:
             self.console.print(
                 f"\nSaved {typed_at:%a %-I:%M %p}: [italic]{escape(sentence)}[/italic]"
             )
-            _, still_waiting = self._attempt(sentence, typed_at)
+            ok, still_waiting = self._attempt(sentence, typed_at)
             if still_waiting:
                 left = len(waiting) - position
                 self.console.print(f"{left} saved sentence{'s' * (left > 1)} still waiting.")
                 return
             self.store.remove_from_inbox(item_id)
+            if not ok:
+                self.console.print("I won't try that one again, so type it afresh if you need it.")
 
     # Understanding
 
@@ -119,6 +126,7 @@ class Donna:
                 route = self.clef.route(sentence)
             intent, view = route.intent.value, route.view.value
             sure = self._is_sure(route.intent)
+        log.debug("intent %s, view %s, sure %s", intent, view, sure)
 
         if intent == "view":
             self._view(view, sentence, typed_at)

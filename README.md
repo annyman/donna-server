@@ -55,6 +55,15 @@ Viewing and undo keep working. The calendar is one file, `~/.local/share/donna/d
 
 Reminders appear on the calendar but don't alert you yet.
 
+## When something looks wrong
+
+Put `--dev` first to see what each model was asked and answered, what the scheduler did, and full
+errors. Your key is never shown, but your sentences and calendar entries are.
+
+```
+donna --dev "study physics 2h by friday"
+```
+
 ## Development
 
 ```

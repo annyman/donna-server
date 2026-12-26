@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -11,6 +12,8 @@ from typing import Protocol
 from .config import Settings
 from .model import Block, Series, State, Task, day_end, day_start
 from .scheduler import FixedConflict, NoRoom, Option, Plan, limit_of
+
+log = logging.getLogger(__name__)
 
 REPEAT_AHEAD = 28  # days of repeating tasks kept on the calendar
 MISSES_BEFORE_ASKING = 3
@@ -430,12 +433,16 @@ class Calendar:
             waiting, urgent = [], False
             is_new = subject not in self.original.tasks
             options.append(Option("Don't add it" if is_new else "Leave things as they were", None))
+            log.debug("clash: %s Options: %s", question, [o.label for o in options])
             picked = self.asker.choose(question, [o.label for o in options])
             if picked is None or options[picked].plan is None:
                 return None
             plan = options[picked].plan
         self.state = plan.state
         outcome = self._outcome(subject)
+        log.debug("planned %s: %s", outcome.task, self.state.blocks_of(subject))
+        for move in outcome.moved:
+            log.debug("moved %s from %s to %s", move.task.title, move.before, move.after)
         for first, second in sorted(plan.back_to_back() - before):
             names = self.state.tasks[first].title, self.state.tasks[second].title
             outcome.notes.append(

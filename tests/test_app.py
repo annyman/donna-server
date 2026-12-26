@@ -292,7 +292,7 @@ def test_two_copies_already_saved_are_added_once(rig):
 def test_a_bad_answer_is_retried_then_reported(rig):
     out = rig.say("read", "not json")
     assert len(rig.cloud_requests) == 2
-    assert "Try wording that differently" in out
+    assert "I couldn't use the cloud model's answer" in out
     assert rig.store.inbox() == []
 
 
@@ -309,6 +309,44 @@ def test_json_is_found_inside_other_text(rig, wrapping):
     reply = wrapping % json.dumps({"items": [READ]})
     assert "Added Read" in rig.say("read", reply)
     assert len(rig.cloud_requests) == 1
+
+
+EXERCISE = {"title": "exercise", "start_time": "19:00", "duration_minutes": 60}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        json.dumps(EXERCISE),
+        json.dumps([EXERCISE]),
+        json.dumps({"items": EXERCISE}),
+        json.dumps({"items": [{**EXERCISE, "start_time": "7pm"}]}),
+        json.dumps({"items": [{**EXERCISE, "start_time": "7:00 PM"}]}),
+        json.dumps({"items": [{**EXERCISE, "start_time": "19:00:00"}]}),
+        json.dumps({"items": [{**EXERCISE, "start_time": "2026-12-28T19:00:00"}]}),
+        json.dumps({"items": [{**EXERCISE, "date": "today", "duration_minutes": "1 hour"}]}),
+        json.dumps({"items": [{**EXERCISE, "date": "null", "priority": "unsure", "demand": 3}]}),
+        json.dumps({"items": [{**EXERCISE, "repeat_days": [], "done_fraction": 0}]}),
+    ],
+)
+def test_loosely_formatted_answers_are_understood(rig, answer):
+    out = rig.say("i need to exercise from 7pm for 1 hr", answer)
+    assert "Added Exercise: Today, Mon 28 Dec, 7:00 PM - 8:00 PM." in out
+    assert len(rig.cloud_requests) == 1
+
+
+def test_a_time_that_makes_no_sense_is_not_dropped(rig):
+    out = rig.say("exercise at 7", [{**EXERCISE, "start_time": "evening-ish"}])
+    assert "start_time can't be 'evening-ish'" in out
+    assert rig.store.load().tasks == {}
+
+
+@pytest.mark.parametrize(
+    "days, count", [("daily", 7), ("weekdays", 5), ("mon, wed and fri", 3), (["Monday"], 1)]
+)
+def test_repeat_days_can_be_words(rig, days, count):
+    rig.say("exercise", [{**EXERCISE, "repeat_days": days}])
+    assert len(rig.store.load().series[1].days) == count
 
 
 def test_ollama_being_off_is_explained_and_the_sentence_kept(rig):

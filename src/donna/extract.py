@@ -6,6 +6,7 @@ Only the sentence and today's date are sent. The calendar never leaves this PC.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -15,7 +16,9 @@ import httpx
 from .config import DAYS, Credentials
 from .model import HIGH, LOW, MEDIUM
 
-LEVEL_NAMES = {"low": LOW, "medium": MEDIUM, "high": HIGH}
+log = logging.getLogger(__name__)
+
+LEVEL_NAMES = {"low": LOW, "medium": MEDIUM, "moderate": MEDIUM, "normal": MEDIUM, "high": HIGH}
 MAX_DURATION = 24 * 60
 
 PROMPT = """\
@@ -45,6 +48,12 @@ exactly these keys, with null for anything the sentence does not say:
 "done_fraction": 0 to 1, how much of it they say they did
 "remaining_minutes": whole number, how much time they say is left
 "extra_minutes": whole number, how much longer they say they need
+
+Example, if today were Monday 2026-03-02 and the sentence were "read from 5pm for 45 min":
+{{"items": [{{"title": "Read", "date": null, "start_time": "17:00", "after_time": null, \
+"before_time": null, "duration_minutes": 45, "deadline_date": null, "deadline_time": null, \
+"repeat_days": null, "repeat_until": null, "priority": null, "demand": null, "unbreakable": null, \
+"done_fraction": null, "remaining_minutes": null, "extra_minutes": null}}]}}
 
 Use 24-hour times. If am or pm is not given, choose the one between 07:00 and 21:59.
 {task}
@@ -106,18 +115,24 @@ class Extractor:
             {"role": "system", "content": prompt},
             {"role": "user", "content": sentence},
         ]
-        for attempt in range(2):
+        problem = ""
+        for _ in range(2):
             reply = self._complete(messages)
             try:
-                return parse_items(reply)
+                items = parse_items(reply, now.date())
+                log.debug("understood: %s", items)
+                return items
             except ValueError as error:
-                if attempt:
-                    break
+                problem = str(error)
+                log.debug("unusable answer: %s", problem)
                 messages += [
                     {"role": "assistant", "content": reply},
-                    {"role": "user", "content": f"That was not valid: {error}. Send it again."},
+                    {"role": "user", "content": f"That can't be used: {error}. Send it again."},
                 ]
-        raise Unreadable("The cloud model's answer made no sense. Try wording that differently.")
+        raise Unreadable(
+            f"I couldn't use the cloud model's answer: {problem}."
+            " Try other wording, or add --dev to see the whole answer."
+        )
 
     def _complete(self, messages: list[dict]) -> str:
         if not self.credentials.llm_key:
@@ -134,18 +149,27 @@ class Extractor:
         if reply.is_error:
             raise CloudError(f"The cloud model gave error {reply.status_code}.{_reason(reply)}")
         try:
-            return reply.json()["choices"][0]["message"]["content"] or ""
-        except (ValueError, KeyError, IndexError, TypeError):
+            content = reply.json()["choices"][0]["message"]["content"] or ""
+            if isinstance(content, list):
+                content = "".join(part.get("text") or "" for part in content)
+            if reply.headers.get("X-Pollinations-Notice"):
+                # Pollinations words some refusals as if the model had said them.
+                raise CloudError(f"The cloud model can't be used. It said: {content[:400]}")
+            return content
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise CloudError("The cloud model sent something that isn't a chat reply.") from None
 
     def _post(self, body: dict) -> httpx.Response:
+        url = f"{self.credentials.llm_url}/chat/completions"
+        log.debug("cloud request to %s: %s", url, json.dumps(body, ensure_ascii=False))
         try:
-            return self.client.post(
-                f"{self.credentials.llm_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self.credentials.llm_key}"},
-                json=body,
+            reply = self.client.post(
+                url, headers={"Authorization": f"Bearer {self.credentials.llm_key}"}, json=body
             )
-        except httpx.HTTPError:
+            log.debug("cloud reply %s: %s", reply.status_code, reply.text)
+            return reply
+        except httpx.HTTPError as error:
+            log.debug("cloud request failed: %r", error)
             raise CloudError("I can't reach the cloud model.") from None
 
 
@@ -157,83 +181,147 @@ def _reason(reply: httpx.Response) -> str:
         return ""
 
 
-def parse_items(reply: str) -> list[Item]:
-    """Check the model's JSON field by field. Raises ValueError with what is wrong."""
-    # Some models think out loud or wrap the JSON in other text, so take just the object.
+def parse_items(reply: str, today: date) -> list[Item]:
+    """Read the model's answer field by field. Raises ValueError with what is wrong.
+
+    Models vary in how closely they follow the format, so anything with one clear meaning is
+    accepted. A wrong time or date is an error, because leaving it out would change the task.
+    """
+    items = [_parse_item(raw, today) for raw in _find_items(reply)]
+    if not items:
+        raise ValueError("it has no items")
+    return items
+
+
+def _find_items(reply: str) -> list[dict]:
+    """The first JSON in the text that holds items, whatever surrounds or wraps it."""
     text = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL)
-    data = json.loads(text[text.find("{") : text.rfind("}") + 1])
-    raw_items = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(raw_items, list) or not raw_items:
-        raise ValueError('expected {"items": [...]} with at least one item')
-    return [_parse_item(raw) for raw in raw_items]
+    if not text.strip():
+        raise ValueError("it was empty")
+    decoder = json.JSONDecoder()
+    for start in re.finditer(r"[{\[]", text):
+        try:
+            data, _ = decoder.raw_decode(text, start.start())
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            data = data.get("items", data.get("item", data))
+        raw_items = data if isinstance(data, list) else [data]
+        if raw_items and all(isinstance(i, dict) and i.keys() & _READERS.keys() for i in raw_items):
+            return raw_items
+    raise ValueError("it has no JSON that describes a task")
 
 
-def _parse_item(raw: object) -> Item:
-    if not isinstance(raw, dict):
-        raise ValueError("each item must be an object")
+def _parse_item(raw: dict, today: date) -> Item:
     item = Item()
-    for name, convert in _CONVERTERS.items():
+    for name, read in _READERS.items():
         value = raw.get(name)
-        if value is None or value == "" or value == []:
+        if isinstance(value, str):
+            value = value.strip()
+        if value in (None, "", []) or str(value).lower() in ("null", "none", "n/a", "unknown"):
             continue
         try:
-            setattr(item, name, convert(value))
+            setattr(item, name, read(value, today))
         except (ValueError, TypeError, KeyError, AttributeError):
-            raise ValueError(f"{name} can't be {value!r}") from None
+            if name not in _OPTIONAL:
+                raise ValueError(f"{name} can't be {value!r}") from None
+            log.debug("ignored %s: %r", name, value)
     return item
 
 
-def _whole(low: int, high: int):
-    def convert(value) -> int | None:
-        number = round(float(value))
-        if not low <= number <= high:
-            raise ValueError
-        return number or None
-
-    return convert
-
-
-def _title(value: str) -> str:
-    title = " ".join(value.split())[:120]
+def _read_title(value, today: date) -> str:
+    title = " ".join(str(value).split())[:120]
     return title[:1].upper() + title[1:]
 
 
-def _time(value: str) -> time:
-    parsed = time.fromisoformat("00:00" if value == "24:00" else value)
-    return parsed.replace(second=0, microsecond=0, tzinfo=None)
+def _read_date(value: str, today: date) -> date:
+    word = value.lower().removeprefix("next ").removeprefix("this ")
+    if word in ("today", "tonight"):
+        return today
+    if word == "tomorrow":
+        return today + timedelta(days=1)
+    if word[:3] in DAYS and word.isalpha() and word.endswith("day"):
+        return today + timedelta(days=(DAYS.index(word[:3]) - today.weekday()) % 7)
+    return date.fromisoformat(re.split(r"[T ]", value)[0])
 
 
-def _fraction(value) -> float:
-    number = float(value)
+def _read_time(value: str, today: date) -> time:
+    text = re.split(r"[T ](?=\d)", value)[-1].lower().replace(".", "")
+    if match := re.fullmatch(r"(\d{1,2})(?::(\d\d))?\s*([ap])m", text):
+        hour, minute = int(match[1]), int(match[2] or 0)
+        if not 1 <= hour <= 12:
+            raise ValueError
+        return time(hour % 12 + (12 if match[3] == "p" else 0), minute)
+    match = re.match(r"(\d{1,2}):(\d\d)(?::\d\d(?:\d+)?)?(?:z|[+-]\d\d:?\d\d)?$", text)
+    if not match:
+        raise ValueError
+    return time(int(match[1]) % 24 if match[1] == "24" else int(match[1]), int(match[2]))
+
+
+def _read_minutes(value, today: date) -> int | None:
+    if isinstance(value, str) and not re.fullmatch(r"[\d.]+", value):
+        minutes = parse_duration(value)
+        if minutes is None:
+            raise ValueError
+        return minutes
+    number = round(float(value))
+    if not 0 <= number <= MAX_DURATION:
+        raise ValueError
+    return number or None
+
+
+def _read_days(value, today: date) -> list[int]:
+    words = re.findall(r"[a-z]+", value.lower()) if isinstance(value, str) else value
+    days = set()
+    for word in words:
+        word = word.lower()
+        if word in ("daily", "everyday", "every", "all"):
+            days |= set(range(7))
+        elif word in ("weekday", "weekdays"):
+            days |= set(range(5))
+        elif word in ("weekend", "weekends"):
+            days |= {5, 6}
+        elif word != "and":
+            days.add(DAYS.index(word[:3]))
+    return sorted(days)
+
+
+def _read_level(value: str, today: date) -> int:
+    return LEVEL_NAMES[value.lower()]
+
+
+def _read_fraction(value, today: date) -> float:
+    percent = isinstance(value, str) and value.endswith("%")
+    number = float(value.rstrip("%")) / 100 if percent else float(value)
     if not 0 <= number <= 1:
         raise ValueError
     return number
 
 
-def _boolean(value) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError
-    return value
+def _read_boolean(value, today: date) -> bool:
+    return {"true": True, "false": False, "yes": True, "no": False}[str(value).lower()]
 
 
-_CONVERTERS = {
-    "title": _title,
-    "date": date.fromisoformat,
-    "start_time": _time,
-    "after_time": _time,
-    "before_time": _time,
-    "duration_minutes": _whole(0, MAX_DURATION),
-    "deadline_date": date.fromisoformat,
-    "deadline_time": _time,
-    "repeat_days": lambda days: sorted({DAYS.index(day[:3].lower()) for day in days}),
-    "repeat_until": date.fromisoformat,
-    "priority": lambda level: LEVEL_NAMES[level.lower()],
-    "demand": lambda level: LEVEL_NAMES[level.lower()],
-    "unbreakable": _boolean,
-    "done_fraction": _fraction,
-    "remaining_minutes": _whole(0, MAX_DURATION),
-    "extra_minutes": _whole(0, MAX_DURATION),
+_READERS = {
+    "title": _read_title,
+    "date": _read_date,
+    "start_time": _read_time,
+    "after_time": _read_time,
+    "before_time": _read_time,
+    "duration_minutes": _read_minutes,
+    "deadline_date": _read_date,
+    "deadline_time": _read_time,
+    "repeat_days": _read_days,
+    "repeat_until": _read_date,
+    "priority": _read_level,
+    "demand": _read_level,
+    "unbreakable": _read_boolean,
+    "done_fraction": _read_fraction,
+    "remaining_minutes": _read_minutes,
+    "extra_minutes": _read_minutes,
 }
+# Safe to do without: clef-flash guesses these instead.
+_OPTIONAL = {"priority", "demand", "unbreakable"}
 
 _DURATION = re.compile(
     r"^(?:(?P<h>\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours))?\s*(?:and\s*)?"

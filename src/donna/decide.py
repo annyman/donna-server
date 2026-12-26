@@ -5,12 +5,16 @@ clef-flash can't write text. It picks between the options it is given and says h
 
 from __future__ import annotations
 
+import json
+import logging
 from dataclasses import dataclass
 
 import httpx
 
 from .config import Credentials
 from .model import HIGH, LOW
+
+log = logging.getLogger(__name__)
 
 INTENTS = {
     "add": "Put something new on the calendar: a task, event, routine or reminder",
@@ -195,14 +199,17 @@ class Clef:
     def _send(self, state: dict, questions: dict) -> dict:
         url = f"{self.credentials.ollama_url}/v1/systemone"
         model = self.credentials.clef_model
+        log.debug("clef-flash is asked about %s: %s", ", ".join(questions), json.dumps(state))
         try:
             reply = self.client.post(
                 url, json={"model": model, "state": state, "questions": questions}
             )
-        except httpx.HTTPError:
+        except httpx.HTTPError as error:
+            log.debug("Ollama request failed: %r", error)
             raise ClefError(
                 f"I can't reach Ollama at {self.credentials.ollama_url}. Is it running?"
             ) from None
+        log.debug("clef-flash reply %s: %s", reply.status_code, reply.text)
         if reply.status_code == 404:
             raise ClefError(
                 f"Ollama doesn't have {model}, or is older than 0.35."
