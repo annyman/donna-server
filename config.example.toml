@@ -8,6 +8,7 @@ confidence = 0.7         # below this, a guess is marked with "?"
 
 # When Donna may plan things. Days you leave out keep 09:00-21:00.
 # Use [] for a day with no planning.
+# Write these in 24-hour time.
 [hours]
 mon = [["09:00", "21:00"]]
 sat = [["10:00", "13:00"], ["15:00", "20:00"]]

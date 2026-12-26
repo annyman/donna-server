@@ -32,7 +32,7 @@ folder where it is, because Donna reads `.env` from it.
 
 ## Settings
 
-Donna plans between 09:00 and 21:00 until you say otherwise. To change that, or the amount of
+Donna plans between 9 AM and 9 PM until you say otherwise. To change that, or the amount of
 protected free time, copy the example and edit it:
 
 ```

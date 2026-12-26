@@ -465,7 +465,7 @@ class Plan:
             late.late_ok, late.not_before, late.not_after = True, None, None
             if offer("", plan):
                 end = max(b.end for b in plan.state.blocks_of(task.id, "planned"))
-                options[-1].label = f"Finish {task.title} later, on {end:%a %d %b at %H:%M}"
+                options[-1].label = f"Finish {task.title} later, on {end:%a %d %b at %-I:%M %p}"
 
         return options
 

@@ -82,7 +82,9 @@ class Donna:
 
     def _work_through(self, waiting: list[tuple[int, datetime, str]]) -> None:
         for position, (item_id, typed_at, sentence) in enumerate(waiting):
-            self.console.print(f"\nSaved {typed_at:%a %H:%M}: [italic]{escape(sentence)}[/italic]")
+            self.console.print(
+                f"\nSaved {typed_at:%a %-I:%M %p}: [italic]{escape(sentence)}[/italic]"
+            )
             _, still_waiting = self._attempt(sentence, typed_at)
             if still_waiting:
                 left = len(waiting) - position
@@ -277,7 +279,7 @@ class Donna:
         else:
             deadline = self.settings.end_of_hours(item.deadline_date)
         if deadline <= self.now:
-            raise Problem(f"its deadline, {deadline:%a %d %b %H:%M}, has already passed.")
+            raise Problem(f"its deadline, {deadline:%a %d %b %-I:%M %p}, has already passed.")
         return deadline
 
     def _set_time(self, task: Task, item: Item, typed_at: datetime) -> None:
@@ -330,7 +332,7 @@ class Donna:
             return f"{title}, no slot"
         days = (start.date() - self.now.date()).days
         near = {-1: ", yesterday", 0: ", today", 1: ", tomorrow"}.get(days, "")
-        return f"{title}, {start:%a %-d %b %H:%M}{near}"
+        return f"{title}, {start:%a %-d %b %-I:%M %p}{near}"
 
     def _change(self, sentence: str, typed_at: datetime, whole_series: bool) -> None:
         calendar = self._calendar()

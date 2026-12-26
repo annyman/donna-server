@@ -38,7 +38,7 @@ def day_name(day: date, today: date) -> str:
 
 def span(start: datetime, end: datetime) -> str:
     later = f" ({end:%a})" if end.date() > start.date() and end != day_end(start.date()) else ""
-    return f"{start:%H:%M}-{end:%H:%M}{later}"
+    return f"{start:%-I:%M %p} - {end:%-I:%M %p}{later}"
 
 
 def day_rows(state: State, day: date, now: datetime, settings: Settings) -> list[Row]:
@@ -54,7 +54,7 @@ def day_rows(state: State, day: date, now: datetime, settings: Settings) -> list
         if len(parts) > 1:
             text += f" (part {parts.index(block) + 1} of {len(parts)})"
         if task.deadline:
-            text += f", due {task.deadline:%a %-d %b %H:%M}"
+            text += f", due {task.deadline:%a %-d %b %-I:%M %p}"
         if "?" in _doubts(task):
             text += f" [{_doubts(task)}]"
         if block.end <= now:
@@ -105,7 +105,7 @@ def show_day(console: Console, state: State, day: date, now: datetime, settings:
     table.add_column()
     for row in rows:
         reminder = row.kind == "reminder"
-        when = f"{row.start:%H:%M}" if reminder else span(row.start, row.end)
+        when = f"{row.start:%-I:%M %p}" if reminder else span(row.start, row.end)
         size = "" if reminder else length(minutes_between(row.start, row.end))
         marker = {"now": ">", "past": "-"}.get(row.kind, "")
         table.add_row(marker, when, size, escape(row.text), style=STYLES[row.kind])
@@ -156,7 +156,7 @@ def show_change(console: Console, verb: str, outcome: Outcome, now: datetime) ->
         blocks = [b for b in outcome.state.blocks_of(task.id, "planned") if not b.interrupted]
         if task.kind == "reminder" and task.status == "active":
             due = task.fixed_start
-            console.print(f"{verb} {title}: {day_name(due.date(), now.date())}, {due:%H:%M}.")
+            console.print(f"{verb} {title}: {day_name(due.date(), now.date())}, {due:%-I:%M %p}.")
         elif task.status == "active":
             console.print(f"{verb} {title}: {_when(blocks, now.date())}.")
         elif task.status == "parked":

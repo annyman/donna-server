@@ -109,7 +109,7 @@ READ = {"title": "read", "duration_minutes": 60}
 
 def test_adding_a_task(rig):
     out = rig.say("read for an hour", [READ])
-    assert "Added Read: Today, Mon 28 Dec, 09:00-10:00." in out
+    assert "Added Read: Today, Mon 28 Dec, 9:00 AM - 10:00 AM." in out
     assert "medium priority, medium demand" in out
 
 
@@ -129,7 +129,7 @@ def test_other_ways_of_asking_to_see_the_calendar_need_no_cloud(rig):
 
 def test_a_missing_duration_is_asked_for(rig):
     out = rig.say("read", [{"title": "read"}], answers=["1h30"])
-    assert "09:00-10:30" in out
+    assert "9:00 AM - 10:30 AM" in out
 
 
 def test_no_duration_means_no_task(rig):
@@ -166,7 +166,7 @@ def test_a_stated_priority_beats_the_guess(rig):
 
 def test_a_time_that_has_passed_today_means_tomorrow(rig):
     out = rig.say("run at 8", [{**READ, "title": "run", "start_time": "08:00"}])
-    assert "Tomorrow, Tue 29 Dec, 08:00-09:00" in out
+    assert "Tomorrow, Tue 29 Dec, 8:00 AM - 9:00 AM" in out
 
 
 def test_by_friday_means_the_end_of_fridays_hours(rig):
@@ -193,7 +193,7 @@ def test_missing_everything_today_is_one_undoable_change(rig):
     rig.say("write", [{"title": "write", "duration_minutes": 60}])
     rig.now += timedelta(hours=3)
     out = rig.say("I did nothing today", intent="missed", entry="all_today")
-    assert "Moved Read to Today, Mon 28 Dec, 12:00-13:00" in out
+    assert "Moved Read to Today, Mon 28 Dec, 12:00 PM - 1:00 PM" in out
     assert "Moved Write" in out
     rig.say("undo")
     assert all(b.start.hour < 12 for b in rig.store.load().blocks)
@@ -210,7 +210,7 @@ def test_half_done(rig):
     out = rig.say(
         "half done", [{"done_fraction": 0.5}], intent="missed", partly_done=True, entry="Read"
     )
-    assert "12:00-13:00" in out
+    assert "12:00 PM - 1:00 PM" in out
 
 
 def test_stopping_a_routine(rig):

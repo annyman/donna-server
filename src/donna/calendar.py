@@ -166,7 +166,7 @@ class Calendar:
     def add(self, task: Task, urgent: bool = False) -> Outcome | None:
         """Place a new task. None means the user chose not to add it."""
         if task.fixed_start and task.fixed_start < self.now:
-            raise Problem(f"{task.fixed_start:%a %d %b %H:%M} has already passed.")
+            raise Problem(f"{task.fixed_start:%a %d %b %-I:%M %p} has already passed.")
         task.id = self.state.next_task_id()
         self.state.tasks[task.id] = task
         return self._settle([task.id], task.id, urgent)
@@ -250,7 +250,7 @@ class Calendar:
         )
         if moment != task.fixed_start:
             if moment < self.now:
-                raise Problem(f"{moment:%a %d %b %H:%M} has already passed.")
+                raise Problem(f"{moment:%a %d %b %-I:%M %p} has already passed.")
             task.fixed_start, task.status = moment, "active"
 
     def _retime(self, task: Task, change: Change) -> None:
@@ -260,7 +260,7 @@ class Calendar:
         if change.start or (task.fixed_start and not (change.after or change.before)):
             moment = datetime.combine(day, change.start or task.fixed_start.time())
             if moment < self.now:
-                raise Problem(f"{moment:%a %d %b %H:%M} has already passed.")
+                raise Problem(f"{moment:%a %d %b %-I:%M %p} has already passed.")
             task.fixed_start, task.not_before, task.not_after = moment, None, None
         else:
             task.fixed_start = None
@@ -421,7 +421,7 @@ class Calendar:
             except NoRoom as clash:
                 options = plan.ways_out(clash.task)
                 limit = limit_of(clash.task, self.now)
-                by = f" before {limit:%a %d %b %H:%M}" if limit else ""
+                by = f" before {limit:%a %d %b %-I:%M %p}" if limit else ""
                 question = f"There isn't room for {clash.task.title}{by}."
             except FixedConflict as clash:
                 options = self._fixed_ways_out(plan, clash)
