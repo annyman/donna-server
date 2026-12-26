@@ -342,6 +342,7 @@ class Donna:
         }
         if traits.reminder.value and not item.duration_minutes:
             values["kind"] = "reminder"
+            item.start_time = item.start_time or item.after_time  # it needs one moment
             guesses.clear()
             if not self._ask_when(item, typed_at):
                 self.console.print(f"{escape(item.title)} was not added, as it has no time.")

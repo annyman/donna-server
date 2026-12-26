@@ -3,7 +3,7 @@
 import io
 import json
 import re
-from datetime import timedelta
+from datetime import time, timedelta
 
 import httpx
 import pytest
@@ -13,7 +13,7 @@ from rich.console import Console
 from donna.app import Donna
 from donna.config import Credentials, Settings
 from donna.decide import Clef
-from donna.extract import Extractor, parse_duration
+from donna.extract import Extractor, Item, heed_bounds, parse_duration
 from donna.store import Store
 
 CREDENTIALS = Credentials(
@@ -652,3 +652,56 @@ def test_moving_everything_is_refused(rig):
     rig.clef = {}
     out = rig.say("move everything tomorrow to monday", intent="change", entry="Special")
     assert "one task at a time" in out and len(planned(rig)) == 4
+
+
+MODELLING = {"title": "3d modelling practice", "duration_minutes": 240, "date": "2026-12-28"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"start_time": "11:00"},  # what really happened
+        {"start_time": "11:00", "after_time": "11:00"},
+        {"after_time": "11:00"},
+    ],
+)
+def test_after_a_time_is_not_a_fixed_start(rig, answer):
+    gym = {"title": "gym", "duration_minutes": 60, "date": "2026-12-28", "start_time": "13:00"}
+    rig.say("add gym for 1h after 1 pm today", [{**gym, "unbreakable": True}])
+    rig.say("add 3d modelling practice for 4 hours today after 11 am", [{**MODELLING, **answer}])
+    assert not rig.asker.asked
+    state = rig.store.load()
+    assert not any(t.fixed_start for t in state.tasks.values())
+    times = {
+        t.title: [f"{b.start:%H:%M}" for b in state.blocks_of(t.id)] for t in state.tasks.values()
+    }
+    assert times == {"3d modelling practice": ["11:00", "14:15", "16:50"], "Gym": ["13:00"]}
+
+
+@pytest.mark.parametrize(
+    "sentence, start, field",
+    [
+        ("gym after 1", "13:00", "after_time"),
+        ("gym after 1:30 pm", "13:30", "after_time"),
+        ("gym before 6 pm", "18:00", "before_time"),
+        ("gym not before 6", "18:00", "after_time"),
+        ("gym at 1", "13:00", "start_time"),
+        ("gym at 1, drawing after 1", "13:00", "start_time"),
+        ("gym at 6 the day after 6 jan", "18:00", "start_time"),
+        ("gym after 1 am", "13:00", "start_time"),
+        ("gym from 5 to 6", "17:00", "start_time"),
+    ],
+)
+def test_limits_and_exact_times_are_told_apart(sentence, start, field):
+    item = heed_bounds(Item(title="Gym", start_time=time.fromisoformat(start)), sentence)
+    found = [n for n in ("start_time", "after_time", "before_time") if getattr(item, n)]
+    assert found == [field]
+
+
+def test_a_reminder_after_a_time_comes_at_that_time(rig):
+    out = rig.say(
+        "remind me to call mum after 5",
+        [{"title": "call mum", "start_time": "17:00"}],
+        reminder=True,
+    )
+    assert "5:00 PM" in out

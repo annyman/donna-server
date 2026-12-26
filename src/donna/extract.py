@@ -35,9 +35,9 @@ exactly these keys, with null for anything the sentence does not say:
 "title": short name in the person's words, without times, dates, durations or "remind me to"
 "date": "YYYY-MM-DD", the day it happens, or the first day of something that repeats. Null if \
 they name no day
-"start_time": "HH:MM", an exact start, such as "at 6"
-"after_time": "HH:MM", earliest start. "Morning" is after 06:00 and before 12:00, "afternoon" is \
-12:00 to 17:00, "evening" is 17:00 to 22:00
+"start_time": "HH:MM", an exact start, such as "at 6". Null for "after 6" or "before 6"
+"after_time": "HH:MM", earliest start, such as "after 6". "Morning" is after 06:00 and \
+before 12:00, "afternoon" is 12:00 to 17:00, "evening" is 17:00 to 22:00
 "before_time": "HH:MM", latest finish on that day
 "duration_minutes": whole number. "6 to 7:30" is start_time 18:00 and 90 minutes
 "deadline_date": "YYYY-MM-DD", for "by", "before" or "due" a day. Do not also set date
@@ -125,10 +125,10 @@ class Extractor:
         items = [i for i in self._extract(sentence, now, ADD_TASK) if i.title]
         if not items:
             raise Unreadable("I couldn't find a task in that. Try naming what you want to do.")
-        return merge_repeats(items)
+        return merge_repeats([heed_bounds(item, sentence) for item in items])
 
     def changes(self, sentence: str, now: datetime) -> Item:
-        return self._extract(sentence, now, CHANGE_TASK)[0]
+        return heed_bounds(self._extract(sentence, now, CHANGE_TASK)[0], sentence)
 
     def days(self, sentence: str, now: datetime) -> tuple[date, date] | None:
         """The first and last day someone asks to see, or None if they don't say."""
@@ -251,6 +251,32 @@ def parse_days(reply: str, today: date) -> tuple[date, date] | None:
     except ValueError:
         raise ValueError(f"first {first!r} and last {last!r} aren't both dates") from None
     return min(days), max(days)
+
+
+_CLOCK = r"(\d{1,2})(?:[:.](\d\d))?(?!\d)\s*(?:([ap])\.?m\b)?"
+_AFTER = re.compile(rf"\b(?:after|not before|later than|earliest)(?: at)? {_CLOCK}")
+_BEFORE = re.compile(rf"(?<!not )\b(?:before|not after|earlier than) {_CLOCK}")
+_EXACTLY = re.compile(rf"(?:\bat|\bfrom|@) ?{_CLOCK}")
+
+
+def heed_bounds(item: Item, sentence: str) -> Item:
+    """Models sometimes turn "after 11 am" into a start at 11, which would fix the task there."""
+    start, text = item.start_time, sentence.lower()
+
+    def says(pattern: re.Pattern) -> bool:
+        for hour, minute, half in pattern.findall(text):
+            same_half = not half or (half == "p") == (start.hour >= 12)
+            if same_half and (int(hour) % 12, int(minute or 0)) == (start.hour % 12, start.minute):
+                return True
+        return False
+
+    if start is None or says(_EXACTLY):
+        return item
+    if says(_AFTER):
+        return replace(item, start_time=None, after_time=start)
+    if says(_BEFORE):
+        return replace(item, start_time=None, before_time=start)
+    return item
 
 
 def merge_repeats(items: list[Item]) -> list[Item]:
