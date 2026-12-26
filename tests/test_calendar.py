@@ -101,6 +101,27 @@ def test_finishing_early_frees_the_rest(world):
     assert world.times("Read") == ["Mon 09:00-09:30"]
 
 
+# Cancelling
+
+
+def test_cancelling_a_task_under_way_removes_all_of_it(world):
+    task = world.add("Exercise", fixed_start=world.at(0, 19))
+    world.now = world.at(0, 19, 14)
+    world.do("cancel", task.id)
+    assert world.times("Exercise") == []
+    world.add("Call", 30, fixed_start=world.now)  # its time is free again
+    assert world.asker.asked == []
+
+
+def test_cancelling_for_something_else_under_way_leaves_no_trace(world):
+    world.add("Exercise", fixed_start=world.at(0, 19))
+    world.now = world.at(0, 19, 14)
+    world.asker.answers = ["Cancel Exercise"]
+    world.add("Call", 30, fixed_start=world.now)
+    assert world.times("Exercise") == []
+    assert world.times("Call") == ["Mon 19:14-19:44"]
+
+
 # Changes
 
 

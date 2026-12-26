@@ -324,7 +324,7 @@ class Calendar:
 
     def cancel(self, task_id: int) -> Outcome:
         self.state.tasks[task_id].status = "cancelled"
-        Plan(self.state, self.now, self.settings).clear(task_id)
+        Plan(self.state, self.now, self.settings).erase(task_id)
         return self._outcome(task_id)
 
     def cancel_series(self, series_id: int) -> Outcome:
@@ -468,7 +468,7 @@ class Calendar:
         for other in clash.others:
             status = "skipped" if other.series_id else "cancelled"
             dropped.state.tasks[other.id].status = status
-            dropped.clear(other.id)
+            dropped.erase(other.id)
         verb = "Skip" if all(t.series_id for t in clash.others) else "Cancel"
         options.append(Option(f"{verb} {names} that day", dropped))
         return options

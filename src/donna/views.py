@@ -51,6 +51,8 @@ def day_rows(state: State, day: date, now: datetime, settings: Settings) -> list
     rows = []
     for block in state.blocks:
         task = state.tasks[block.task_id]
+        if task.status in ("cancelled", "skipped"):
+            continue
         if block.state == "missed" or block.start >= closes or block.end <= opens:
             continue
         parts = [b for b in state.blocks_of(task.id) if b.state != "missed"]

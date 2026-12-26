@@ -148,3 +148,10 @@ def test_task_names_cannot_break_the_layout(world, lines):
 def test_tasks_without_a_slot_are_listed(world, lines):
     world.state.tasks[9] = Task(9, "Someday", duration=60, status="parked")
     assert any("Someday (1h)" in line for line in lines(110, show_days, 1))
+
+
+def test_cancelled_tasks_are_not_shown(world, lines):
+    """Calendars saved by earlier versions can hold leftovers of a cancelled task."""
+    task = world.add("Exercise")
+    world.state.tasks[task.id].status = "cancelled"
+    assert not any("Exercise" in line for line in lines())

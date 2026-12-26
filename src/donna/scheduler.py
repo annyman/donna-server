@@ -479,6 +479,12 @@ class Plan:
             if not block.interrupted:
                 self._lift(block)
 
+    def erase(self, task_id: int) -> None:
+        """Drop the task's blocks that aren't over, including all of one under way."""
+        self.state.blocks = [
+            b for b in self.state.blocks if b.task_id != task_id or b.state != "planned"
+        ]
+
     def back_to_back(self) -> set[tuple[int, int]]:
         """Pairs of upcoming demanding blocks without a break between them."""
         rest = timedelta(minutes=self.settings.recovery_minutes)
