@@ -60,3 +60,9 @@ def test_help(donna):
     code, out = donna("--help")
     assert code == 0
     assert "--dev" in out
+
+
+def test_dev_mode_can_come_last(donna):
+    out = donna("read for an hour", "--dev")[1]
+    assert "Traceback" in out
+    assert "--dev" not in out

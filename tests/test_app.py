@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 from datetime import timedelta
 
 import httpx
@@ -133,6 +134,54 @@ def test_other_ways_of_asking_to_see_the_calendar_need_no_cloud(rig):
     rig.cloud_status = None
     out = rig.say("so how is wednesday looking", intent="view", view="wednesday")
     assert "Wednesday 30 Dec" in out
+
+
+def days_shown(out):
+    return re.findall(r"^(?:\w+, )?(?:\w+) (\d+ \w{3})$", out, flags=re.MULTILINE)
+
+
+@pytest.mark.parametrize(
+    ("sentence", "view"),
+    [
+        ("gimme the schedule for next to next week", "other"),
+        ("gimme the schedule for next to next week", "next_week"),
+        ("show me the week after next", "next_week"),
+        ("gimme the schedule for 4th jan week", "other"),
+        ("what's on in the week of January 6th", "other"),
+    ],
+)
+def test_a_later_week_is_shown_without_the_cloud(rig, sentence, view):
+    rig.now -= timedelta(days=2)  # Saturday 26 December
+    rig.cloud_status = None
+    out = rig.say(sentence, intent="view", view=view)
+    assert days_shown(out) == [f"{day} Jan" for day in range(4, 11)]
+
+
+def test_other_days_are_read_by_the_cloud(rig):
+    rig.items = '{"first": "2027-01-04", "last": "2027-01-06"}'
+    out = rig.say("show me the first three days back at work", intent="view", view="other")
+    assert days_shown(out) == ["4 Jan", "5 Jan", "6 Jan"]
+
+
+def test_a_view_that_names_no_day_says_so(rig):
+    rig.items = '{"first": null, "last": null}'
+    out = rig.say("show me the thing", intent="view", view="other")
+    assert "couldn't tell which days" in out and len(rig.cloud_requests) == 1
+
+
+def test_a_very_long_view_is_cut_short(rig):
+    rig.items = '{"first": "2027-01-01", "last": "2027-12-31"}'
+    out = rig.say("show me all of next year", intent="view", view="other")
+    assert "365 days" in out and len(days_shown(out)) == 31
+
+
+def test_routines_show_in_weeks_beyond_those_planned_and_are_not_saved(rig):
+    gym = {**READ, "title": "gym", "start_time": "18:00", "repeat_days": ["mon"]}
+    rig.say("gym on mondays", [gym])
+    before = rig.store.load()
+    out = rig.say("the week of 1 march", intent="view", view="other")
+    assert "1 │ 6:00 PM - 7:00 PM" in out
+    assert rig.store.load() == before
 
 
 def test_a_missing_duration_is_asked_for(rig):

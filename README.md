@@ -9,6 +9,7 @@ donna "remind me to call mum tomorrow at 11"
 donna "move gym to 7"
 donna "didn't finish physics"
 donna "what's on thursday?"
+donna "show me the week of 4 jan"
 donna "undo"
 ```
 

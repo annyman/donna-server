@@ -12,17 +12,29 @@ from textwrap import shorten
 from rich.console import Console
 from rich.markup import escape
 
-from .calendar import Calendar, Change, Outcome, Problem, moves_between, recent, refresh, upcoming
+from .calendar import (
+    Calendar,
+    Change,
+    Outcome,
+    Problem,
+    moves_between,
+    recent,
+    refresh,
+    upcoming,
+    with_later_repeats,
+)
 from .config import Settings
 from .decide import ALL_TODAY, MAX_ENTRIES, Clef, ClefError, Guess, TooLong, Traits
 from .extract import CloudError, Extractor, Item, Unreadable, parse_duration
 from .model import Series, State, Task, day_end
 from .store import Store
 from .views import show_change, show_day, show_days, show_moves
+from .when import read_days
 
 log = logging.getLogger(__name__)
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+MAX_DAYS_SHOWN = 31
 # Common requests answered without asking any model, so they work even if Ollama is off.
 PLAIN = {
     "": ("view", "today"),
@@ -186,7 +198,22 @@ class Donna:
         today = self.now.date()
         monday = today - timedelta(days=today.weekday())
         first, count = today, 1
-        if view == "tomorrow":
+        # Dates are read here first, as clef-flash can only choose from the days it is offered.
+        asked = read_days(sentence, typed_at.date())
+        if view == "other" and not asked:
+            with self._thinking():
+                asked = self.extractor.days(sentence, typed_at)
+            if not asked:
+                raise Problem(
+                    "I couldn't tell which days you meant."
+                    ' Try a date, like "4 jan" or "the week of 4 jan".'
+                )
+        if asked:
+            first, count = asked[0], (asked[1] - asked[0]).days + 1
+            if count > MAX_DAYS_SHOWN:
+                self.console.print(f"That's {count} days, so here are the first {MAX_DAYS_SHOWN}.")
+                count = MAX_DAYS_SHOWN
+        elif view == "tomorrow":
             first = today + timedelta(days=1)
         elif view == "this_week":
             first, count = monday, 7
@@ -194,13 +221,9 @@ class Donna:
             first, count = monday + timedelta(days=7), 7
         elif view in WEEKDAYS:
             first = today + timedelta(days=(WEEKDAYS.index(view) - today.weekday()) % 7)
-        elif view == "other":
-            with self._thinking():
-                item = self.extractor.changes(sentence, typed_at)
-            if not item.date:
-                raise Problem("I couldn't tell which day you meant.")
-            first = item.date
-        show_days(self.console, self._load(), first, count, self.now, self.settings)
+        last = first + timedelta(days=count - 1)
+        state = with_later_repeats(self._load(), first, last, self.now, self.settings)
+        show_days(self.console, state, first, count, self.now, self.settings)
 
     def _undo(self) -> None:
         label = self.store.undo()

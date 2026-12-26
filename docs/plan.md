@@ -35,7 +35,8 @@
 - **Done:** assumed once the time has passed, unless you say otherwise.
 - **Missed:** moves to the next good slot. After three misses, Donna asks whether to shrink, split
   or drop it. A missed repeat is skipped.
-- **Repeats:** daily and weekly, kept on the calendar four weeks ahead.
+- **Repeats:** daily and weekly, kept on the calendar four weeks ahead. Looking further ahead shows where they
+  would go.
 
 ## Later
 

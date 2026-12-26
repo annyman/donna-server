@@ -26,11 +26,12 @@ Tell Donna what you want in your own words:
   donna "move gym to 7"
   donna "didn't finish physics"
   donna "what's on thursday?"
+  donna "show me the week of 4 jan"
   donna "undo"
 
 On its own, donna shows today.
 
-Add --dev first to see what each model was asked and answered, and full errors:
+Add --dev to see what each model was asked and answered, and full errors:
 
   donna --dev "study physics 2h by friday"
 """
@@ -73,9 +74,9 @@ def show_logs(console: Console) -> None:
 
 def main() -> None:
     words = sys.argv[1:]
-    dev = words[:1] == ["--dev"]
+    dev = "--dev" in (words[:1] + words[-1:])
     if dev:
-        words = words[1:]
+        words.remove("--dev")
     if words in (["--help"], ["-h"]):
         print(HELP)
         return

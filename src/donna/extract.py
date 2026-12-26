@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 
@@ -70,6 +71,18 @@ The person is changing or reporting on one existing entry, so return exactly one
 the new values. In "move Monday's gym to Tuesday at 7", date is Tuesday and start_time is 19:00; \
 Monday only says which entry they mean. Set title only if they are renaming it."""
 
+VIEW_PROMPT = """\
+Someone is asking to see part of their calendar. Return JSON with the days they want to see.
+
+Today: {now:%A %Y-%m-%d}
+Weeks run from Monday to Sunday:
+{weeks}
+
+Return {{"first": "YYYY-MM-DD", "last": "YYYY-MM-DD"}}. For one day, both are that day. For a week \
+named by a date in it, such as "the 4th jan week", give the Monday and Sunday around that date. \
+If they name no day, week or month, both are null.
+Reply with the JSON object only."""
+
 
 class CloudError(Exception):
     """The cloud model can't be used right now. The sentence is worth keeping."""
@@ -113,9 +126,24 @@ class Extractor:
     def changes(self, sentence: str, now: datetime) -> Item:
         return self._extract(sentence, now, CHANGE_TASK)[0]
 
+    def days(self, sentence: str, now: datetime) -> tuple[date, date] | None:
+        """The first and last day someone asks to see, or None if they don't say."""
+        monday = now.date() - timedelta(days=now.weekday())
+        names = {-1: "Last week", 0: "This week", 1: "Next week", 2: "The week after next"}
+        weeks = []
+        for n in range(-1, 10):
+            first = monday + timedelta(weeks=n)
+            weeks.append(f"{names.get(n, f'In {n} weeks')}: {first} to {first + timedelta(days=6)}")
+        prompt = VIEW_PROMPT.format(now=now, weeks="\n".join(weeks))
+        return self._read(prompt, sentence, lambda reply: parse_days(reply, now.date()))
+
     def _extract(self, sentence: str, now: datetime, task: str) -> list[Item]:
         dates = "\n".join(f"{now + timedelta(days=n):%A %Y-%m-%d}" for n in range(15))
         prompt = PROMPT.format(now=now, dates=dates, days=json.dumps(DAYS), task=task)
+        return self._read(prompt, sentence, lambda reply: parse_items(reply, now.date()))
+
+    def _read(self, prompt: str, sentence: str, parse: Callable):
+        """Ask the model, giving it one more try if `parse` can't use its answer."""
         messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": sentence},
@@ -124,9 +152,9 @@ class Extractor:
         for _ in range(2):
             reply = self._complete(messages)
             try:
-                items = parse_items(reply, now.date())
-                log.debug("understood: %s", items)
-                return items
+                answer = parse(reply)
+                log.debug("understood: %s", answer)
+                return answer
             except ValueError as error:
                 problem = str(error)
                 log.debug("unusable answer: %s", problem)
@@ -204,6 +232,23 @@ def parse_items(reply: str, today: date) -> list[Item]:
     return items
 
 
+def parse_days(reply: str, today: date) -> tuple[date, date] | None:
+    """Read the first and last day from the model's answer. Raises ValueError if it has none."""
+    for data in _find_json(reply):
+        if isinstance(data, dict) and data.keys() & {"first", "last"}:
+            break
+    else:
+        raise ValueError("it has no JSON with first and last")
+    first, last = data.get("first"), data.get("last")
+    if not (first or last):
+        return None
+    try:
+        days = [_read_date(str(value).strip(), today) for value in (first or last, last or first)]
+    except ValueError:
+        raise ValueError(f"first {first!r} and last {last!r} aren't both dates") from None
+    return min(days), max(days)
+
+
 def merge_repeats(items: list[Item]) -> list[Item]:
     """Join items that are the same thing on different days, which models sometimes list apart."""
     groups: dict[tuple, list[Item]] = {}
@@ -235,17 +280,22 @@ def _join(group: list[Item]) -> Item | None:
     return replace(group[0], date=first, repeat_days=sorted(days), repeat_until=last)
 
 
-def _find_items(reply: str) -> list[dict]:
-    """The first JSON in the text that holds items, whatever surrounds or wraps it."""
+def _find_json(reply: str) -> Iterator:
+    """Every piece of JSON in the text, whatever surrounds or wraps it."""
     text = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL)
     if not text.strip():
         raise ValueError("it was empty")
     decoder = json.JSONDecoder()
     for start in re.finditer(r"[{\[]", text):
         try:
-            data, _ = decoder.raw_decode(text, start.start())
+            yield decoder.raw_decode(text, start.start())[0]
         except ValueError:
             continue
+
+
+def _find_items(reply: str) -> list[dict]:
+    """The first JSON in the text that holds items."""
+    for data in _find_json(reply):
         if isinstance(data, dict):
             data = data.get("items", data.get("item", data))
         raw_items = data if isinstance(data, list) else [data]

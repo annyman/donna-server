@@ -80,17 +80,35 @@ def refresh(state: State, now: datetime, settings: Settings) -> list[str]:
                 task.status = "done"
         elif state.remaining(task) <= 0:
             task.status = "done"
-    return _extend_repeats(state, now, settings)
+    last = now.date() + timedelta(days=REPEAT_AHEAD)
+    return _fill_repeats(state, now.date(), last, now, settings)
 
 
-def _extend_repeats(state: State, now: datetime, settings: Settings) -> list[str]:
+def with_later_repeats(
+    state: State, first: date, last: date, now: datetime, settings: Settings
+) -> State:
+    """The calendar with repeats filled in on these days too, for looking beyond REPEAT_AHEAD.
+
+    It is a copy to show, not to save: repeats that far off are planned when they get closer.
+    """
+    first = max(first, now.date() + timedelta(days=REPEAT_AHEAD + 1))
+    if last < first:
+        return state
+    state = _copy(state)
+    _fill_repeats(state, first, last, now, settings)
+    return state
+
+
+def _fill_repeats(
+    state: State, first: date, last: date, now: datetime, settings: Settings
+) -> list[str]:
     known = {(t.series_id, t.occurrence) for t in state.tasks.values() if t.series_id}
     added = []
     for series in state.series.values():
         if not series.active:
             continue
-        for offset in range(REPEAT_AHEAD + 1):
-            day = now.date() + timedelta(days=offset)
+        for offset in range((last - first).days + 1):
+            day = first + timedelta(days=offset)
             wanted = (
                 day.weekday() in series.days
                 and day >= series.start_date
