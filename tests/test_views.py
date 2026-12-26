@@ -47,7 +47,38 @@ def test_the_timeline_follows_the_table(world, lines):
     assert [word for word in labels.split()] == ["9am", "11am", "3pm", "4pm", "9pm"]
     first, second = (len(part) for part in top.split())
     assert first == pytest.approx(2 * second, abs=1)  # to scale
-    assert ticks.index("│") == top.index("░")
+    assert ticks.index("│") == top.index("▐")
+
+
+@pytest.mark.parametrize("width", [60, 80, 100, 137])
+def test_blocks_start_and_end_on_their_time_marks(world, lines, width):
+    for hour, minutes in ((10, 60), (12, 90), (14, 60), (15, 120), (20, 60)):
+        world.add(f"At {hour}", minutes, fixed_start=world.at(0, hour))
+    _, top, _, _, ticks, *_ = timeline(lines(width))
+    edges = [i for i, character in enumerate(top) if character in "▐▌"]
+    assert len(edges) == 9  # the blocks at 14:00 and 15:00 touch, and share a mark
+    assert all(ticks[edge] == "│" for edge in edges)
+
+
+def test_an_empty_morning_is_left_out(world, lines):
+    world.add("Exercise", 60, fixed_start=world.at(0, 19))
+    world.now = world.at(0, 18, 40)
+    now, _, middle, _, _, _, labels, *_ = timeline(lines())
+    assert labels.split() == ["6pm", "7pm", "8pm", "9pm"]
+    assert "Exercise" in middle
+    assert now.index("▼") < middle.index("▐")
+
+
+def test_a_morning_with_tasks_is_kept(world, lines):
+    world.add("Run", 60, fixed_start=world.at(0, 9))
+    world.now = world.at(0, 18, 40)
+    assert timeline(lines())[6].split()[:2] == ["9am", "10am"]
+
+
+def test_now_is_shown_even_after_hours(world, lines):
+    world.add("Run", 60, fixed_start=world.at(0, 19))
+    world.now = world.at(0, 22, 30)
+    assert "now ▼" in timeline(lines())[0]
 
 
 def test_a_narrow_block_shows_its_number_instead(world, lines):

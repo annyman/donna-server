@@ -108,6 +108,9 @@ def show_day(console: Console, state: State, day: date, now: datetime, settings:
     if not bars:
         return
     times = [moment for window in settings.windows(day) for moment in window]
+    if day == now.date():
+        # Skip the part of today that has passed, unless something happened in it.
+        times = [moment for moment in times if moment > now] + [now]
     times += [moment for row in listed for moment in (row.start, row.end)]
     opens, closes = hours_around(
         [min(max(moment, day_start(day)), day_end(day)) for moment in times], day_end(day)

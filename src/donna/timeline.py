@@ -52,6 +52,7 @@ class _Row:
 
     def __init__(self, width: int):
         self.cells = [(" ", "")] * width
+        self.edges: dict[int, str] = {}  # colour of a block ending in a column
 
     def write(self, column: int, text: str, style: str = "") -> None:
         for character in text:
@@ -64,6 +65,9 @@ class _Row:
             for extra in range(1, size):
                 self.cells[column + extra] = ("", style)
             column += size
+
+    def edge(self, column: int) -> str | None:
+        return self.edges.get(column)
 
     def is_free(self, start: int, end: int) -> bool:
         return all(text == " " for text, _ in self.cells[max(start, 0) : end])
@@ -120,24 +124,32 @@ def show_timeline(
         if right - left >= 8:
             blocks[1].write((left + right) // 2 - 2, "free", "dim italic")
 
-    for bar in bars:
-        left = min(column(bar.start), axis_end - 1)
-        right = max(column(bar.end), left + 1)
+    # Time marks are drawn in the middle of a column, so blocks begin and end there too, with half
+    # a column of colour at each edge.
+    lefts = [min(column(bar.start), axis_end - 1) for bar in bars]
+    for index, bar in enumerate(bars):
+        left = lefts[index]
+        following = lefts[index + 1] if index + 1 < len(bars) else axis_end
+        right = max(column(bar.end), min(left + 2, following), left + 1)
         fill = colour(bar.number, bar.kind)
         ink = "#d0d0d0" if bar.kind == "past" else "#101010"
         style = f"{'bold ' if bar.kind == 'now' else ''}{ink} on {fill}"
+        room = right - left - 1
         for row in blocks:
-            row.write(left, ("░" if plain else " ") * (right - left), style)
-        room = right - left
+            touching = row.edge(left)  # the block before may end in this very column
+            row.write(left, "▐", f"{fill} on {touching}" if touching else fill)
+            row.write(left + 1, ("░" if plain else " ") * room, style)
+            row.write(right, "▌", fill)
+            row.edges[right] = fill
         label = _fit(bar.title, room) or _fit(str(bar.number), room)
-        blocks[1].write(left + (room - cell_len(label)) // 2, label, style)
+        blocks[1].write(left + 1 + (room - cell_len(label)) // 2, label, style)
 
     axis.write(0, "━" * (axis_end + 2) + "▶")
     edges = [bar.start for bar in bars] + reminders + [bar.end for bar in bars] + [opens, closes]
     for moment in sorted({min(max(edge, opens), closes) for edge in edges}):
         at = column(moment)
         ticks.write(at, "│")
-        axis.write(at, "┿")
+        axis.write(at, "┿" if at else "┝")
     for moment in reminders:
         ticks.write(column(moment), "◆", "yellow")
 
@@ -154,7 +166,7 @@ def show_timeline(
     if now and opens <= now <= closes:
         at = column(now)
         marker = _Row(width)
-        text, left = ("▼ now", at) if at + 5 <= width else ("now ▼", at - 4)
+        text, left = ("now ▼", at - 4) if at >= 4 else ("▼ now", at)
         marker.write(left, text, "bold red")
         console.print(marker.text())
     for row in [*blocks, ticks, axis, *labels]:
