@@ -109,7 +109,9 @@ def main(clef: Clef, extractor: Extractor) -> int:
         out.truncate()
         started = time.monotonic()
         donna.run(sentence)
-        actual = out.getvalue().strip()
+        # The new timetable follows a blank line. Only what was understood is compared.
+        lines = out.getvalue().strip().split("\n\n")[0].splitlines()
+        actual = "\n".join(line for line in lines if "To take this back" not in line)
         same = essentials(actual) == essentials(expected)
         matched += same
         verdict = "SAME" if actual == expected else "SAME, other levels" if same else "DIFFERENT"
