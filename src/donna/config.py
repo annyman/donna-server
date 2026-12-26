@@ -49,6 +49,7 @@ class Credentials:
     llm_key: str
     llm_url: str
     llm_model: str
+    llm_reasoning: str  # how long the model may think first; "default" leaves it alone
     ollama_url: str
     clef_model: str
 
@@ -124,6 +125,7 @@ def load_credentials(repo: Path = Path(__file__).parents[2]) -> Credentials:
         llm_key=setting("DONNA_LLM_API_KEY", ""),
         llm_url=setting("DONNA_LLM_BASE_URL", "https://gen.pollinations.ai/v1").rstrip("/"),
         llm_model=setting("DONNA_LLM_MODEL", "nvidia/nemotron-3.5-lightning"),
+        llm_reasoning=setting("DONNA_LLM_REASONING", "none").lower(),
         ollama_url=setting("DONNA_OLLAMA_URL", "http://localhost:11434").rstrip("/"),
         clef_model=setting("DONNA_CLEF_MODEL", "clef-flash"),
     )

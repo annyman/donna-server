@@ -43,7 +43,8 @@ exactly these keys, with null for anything the sentence does not say:
 "repeat_days": list from {days}, for things that repeat. "Daily" is all seven
 "repeat_until": "YYYY-MM-DD", the last day of the repeat
 "priority": "low", "medium" or "high", only if they say how important it is
-"demand": "low", "medium" or "high", only if they say how hard or draining it is
+"demand": "low", "medium" or "high", only if they say how hard or draining it is, or \
+what its load is
 "unbreakable": true if they say it must not be split or interrupted, false if they say it can be
 "done_fraction": 0 to 1, how much of it they say they did
 "remaining_minutes": whole number, how much time they say is left
@@ -138,9 +139,15 @@ class Extractor:
         if not self.credentials.llm_key:
             raise CloudError("There's no cloud model key yet. Add DONNA_LLM_API_KEY to .env.")
         body = {"model": self.credentials.llm_model, "messages": messages}
-        reply = self._post({**body, "response_format": {"type": "json_object"}})
-        if reply.status_code in (400, 422):
-            reply = self._post(body)  # not every model has a JSON mode
+        json_mode = {"response_format": {"type": "json_object"}}
+        reasoning = {"reasoning_effort": self.credentials.llm_reasoning}
+        if self.credentials.llm_reasoning == "default":
+            reasoning = {}
+        # Not every model takes these settings, so drop them one at a time if refused.
+        for extras in ({**json_mode, **reasoning}, json_mode, {}):
+            reply = self._post({**body, **extras})
+            if reply.status_code not in (400, 422):
+                break
         if reply.status_code in (401, 403):
             raise CloudError(f"The cloud model refused your key.{_reason(reply)}")
         if reply.status_code == 402:

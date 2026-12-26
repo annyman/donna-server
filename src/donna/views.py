@@ -5,13 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from rich import box
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
 from .calendar import Moved, Outcome
 from .config import Settings
-from .model import LEVELS, State, Task, day_end, day_start, minutes_between
+from .model import HIGH, LEVELS, LOW, MEDIUM, State, Task, day_end, day_start, minutes_between
 from .scheduler import round_up
 
 SHORTEST_FREE = 15  # shorter gaps are just the space between tasks
@@ -21,8 +22,9 @@ SHORTEST_FREE = 15  # shorter gaps are just the space between tasks
 class Row:
     start: datetime
     end: datetime
-    text: str
     kind: str  # past | now | next | free | reminder
+    title: str = "Free"
+    task: Task | None = None
 
 
 def length(minutes: int) -> str:
@@ -51,18 +53,14 @@ def day_rows(state: State, day: date, now: datetime, settings: Settings) -> list
         if block.state == "missed" or block.start >= closes or block.end <= opens:
             continue
         parts = [b for b in state.blocks_of(task.id) if b.state != "missed"]
-        text = task.title
+        title = task.title
         if len(parts) > 1:
-            text += f" (part {parts.index(block) + 1} of {len(parts)})"
-        if task.deadline:
-            text += f", due {task.deadline:%a %-d %b %-I:%M %p}"
-        if "?" in _doubts(task):
-            text += f" [{_doubts(task)}]"
+            title += f" (part {parts.index(block) + 1} of {len(parts)})"
         if block.end <= now:
             kind = "past"
         else:
             kind = "now" if block.start <= now else "next"
-        rows.append(Row(block.start, block.end, text, kind))
+        rows.append(Row(block.start, block.end, kind, title, task))
 
     busy = sorted((r.start, r.end) for r in rows)
     for start, end in settings.windows(day):
@@ -70,46 +68,69 @@ def day_rows(state: State, day: date, now: datetime, settings: Settings) -> list
         for busy_start, busy_end in [*busy, (end, end)]:
             gap_end = min(busy_start, end)
             if day >= now.date() and minutes_between(cursor, gap_end) >= SHORTEST_FREE:
-                rows.append(Row(cursor, gap_end, "free", "free"))
+                rows.append(Row(cursor, gap_end, "free"))
             cursor = max(cursor, busy_end)
 
     for task in state.tasks.values():
         due = task.fixed_start
         if task.kind == "reminder" and task.status != "cancelled" and opens <= due < closes:
-            rows.append(Row(due, due, f"Reminder: {task.title}", "reminder"))
+            rows.append(Row(due, due, "reminder", f"Reminder: {task.title}"))
     return sorted(rows, key=lambda r: (r.start, r.end))
 
 
-def _doubts(task: Task) -> str:
-    """The guesses Donna isn't sure of, such as "high demand?"."""
-    words = {
-        "priority": f"{LEVELS[task.priority]} priority?",
-        "demand": f"{LEVELS[task.demand]} demand?",
-        "splittable": "can be split?" if task.splittable else "can't be split?",
-    }
-    return ", ".join(words[guess] for guess in task.guesses if guess in words)
+STYLES = {"past": "dim", "now": "bold green", "next": "", "free": "dim", "reminder": "yellow"}
+BARS = {"past": "bright_black", "now": "green", "next": "blue", "free": "", "reminder": "yellow"}
+LEVEL_COLOURS = {LOW: "green", MEDIUM: "yellow", HIGH: "red"}
+TALLEST = 4  # lines a long block may take up
 
 
-STYLES = {"past": "dim", "now": "bold green", "next": "", "free": "dim cyan", "reminder": "yellow"}
+def _level(task: Task, name: str, colour: bool = True) -> str:
+    """A priority or load, with a "?" if Donna is guessing."""
+    level = getattr(task, name)
+    text = LEVELS[level].capitalize() + (" ?" if name in task.guesses else "")
+    return f"[{LEVEL_COLOURS[level]}]{text}[/]" if colour else text
 
 
 def show_day(console: Console, state: State, day: date, now: datetime, settings: Settings):
-    console.print(f"\n[bold]{day_name(day, now.date())}[/bold]")
+    """One day as a calendar: a row per block, taller for longer ones."""
     rows = day_rows(state, day, now, settings)
+    console.print(f"\n[bold]{day_name(day, now.date())}[/bold]")
     if not rows:
         console.print("  Nothing planned.")
         return
-    table = Table(box=None, show_header=False, padding=(0, 2, 0, 0))
-    table.add_column(width=1)
-    table.add_column(no_wrap=True)
-    table.add_column(justify="right", no_wrap=True)
-    table.add_column()
+    has_deadlines = any(row.task and row.task.deadline for row in rows)
+    # The times already show how long a block is, so its length is the column to lose.
+    has_length = not has_deadlines or console.width >= 90
+    table = Table(
+        box=box.ROUNDED, show_lines=True, header_style="bold", border_style="bright_black"
+    )
+    table.add_column("", width=1)
+    table.add_column("Time", no_wrap=True)
+    if has_length:
+        table.add_column("Length", justify="right", no_wrap=True)
+    table.add_column("Task", min_width=12, overflow="fold")
+    table.add_column("Priority", no_wrap=True)
+    table.add_column("Load", no_wrap=True)
+    if has_deadlines:
+        table.add_column("Due", no_wrap=True)
     for row in rows:
-        reminder = row.kind == "reminder"
-        when = f"{row.start:%-I:%M %p}" if reminder else span(row.start, row.end)
-        size = "" if reminder else length(minutes_between(row.start, row.end))
-        marker = {"now": ">", "past": "-"}.get(row.kind, "")
-        table.add_row(marker, when, size, escape(row.text), style=STYLES[row.kind])
+        minutes = minutes_between(row.start, row.end)
+        height = min(max(round(minutes / 60), 1), TALLEST)
+        bar = "\n".join("█" * height) if BARS[row.kind] else "\n" * (height - 1)
+        cells = [
+            f"[{BARS[row.kind]}]{bar}[/]" if BARS[row.kind] else bar,
+            span(row.start, row.end) if minutes else f"{row.start:%-I:%M %p}",
+        ]
+        if has_length:
+            cells.append(length(minutes) if minutes else "")
+        cells.append(escape(row.title))
+        colour = row.kind != "past"
+        for name in ("priority", "demand"):
+            cells.append(_level(row.task, name, colour) if row.task else "")
+        if has_deadlines:
+            due = row.task and row.task.deadline
+            cells.append(f"{due:%a %-d %b}\n{due:%-I:%M %p}" if due else "")
+        table.add_row(*cells, style=STYLES[row.kind])
     console.print(table)
 
 
@@ -165,12 +186,10 @@ def show_change(console: Console, verb: str, outcome: Outcome, now: datetime) ->
         else:
             console.print(f"{verb} {title}.")
         if task.status == "active" and task.kind == "task":
-            sure = [
-                f"{LEVELS[getattr(task, name)]} {name}"
-                for name in ("priority", "demand")
-                if name not in task.guesses
-            ]
-            console.print(f"  {', '.join(sure + [d for d in [_doubts(task)] if d])}", style="dim")
+            facts = [f"Priority: {_level(task, 'priority')}", f"Load: {_level(task, 'demand')}"]
+            if "splittable" in task.guesses:
+                facts.append(f"Can be split: {'Yes' if task.splittable else 'No'} ?")
+            console.print("  " + "   ".join(facts))
     show_moves(console, outcome.moved, now)
     for note in outcome.notes:
         console.print(f"  {escape(note)}")

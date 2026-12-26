@@ -15,7 +15,9 @@ from donna.decide import Clef
 from donna.extract import Extractor, parse_duration
 from donna.store import Store
 
-CREDENTIALS = Credentials("key", "https://cloud.test/v1", "small", "http://ollama.test", "clef")
+CREDENTIALS = Credentials(
+    "key", "https://cloud.test/v1", "small", "none", "http://ollama.test", "clef"
+)
 
 # From a real failure: a request of 1587 characters came to 755 tokens.
 CHARS_PER_TOKEN = 2.1
@@ -27,7 +29,7 @@ class Rig:
         self.clef = {}  # question name -> answer; unset questions get a safe default
         self.items = [{}]
         self.cloud_status = 200
-        self.no_json_mode = False
+        self.refused = set()  # request settings the model doesn't take
         self.cloud_requests = []
         self.clef_requests = []
         self.asker = FakeAsker()
@@ -83,8 +85,8 @@ class Rig:
             raise httpx.ConnectError("offline")
         body = json.loads(request.content)
         self.cloud_requests.append(body)
-        if self.no_json_mode and "response_format" in body:
-            return httpx.Response(400, json={"error": {"message": "response_format?"}})
+        if self.refused & body.keys():
+            return httpx.Response(400, json={"error": {"message": "unknown setting"}})
         content = self.items if isinstance(self.items, str) else json.dumps({"items": self.items})
         if self.cloud_status >= 400:
             error = {"code": "NOPE", "message": "The provider's own reason."}
@@ -116,7 +118,7 @@ READ = {"title": "read", "duration_minutes": 60}
 def test_adding_a_task(rig):
     out = rig.say("read for an hour", [READ])
     assert "Added Read: Today, Mon 28 Dec, 9:00 AM - 10:00 AM." in out
-    assert "medium priority, medium demand" in out
+    assert "Priority: Medium   Load: Medium" in out
 
 
 def test_viewing_and_undo_work_with_no_models_at_all(rig):
@@ -158,15 +160,15 @@ def test_a_reminder_shows_on_the_day(rig):
 
 def test_unsure_guesses_are_marked_and_can_be_corrected(rig):
     out = rig.say("read", [READ], demand=(2, 0.4))
-    assert "high demand?" in out
+    assert "Priority: Medium   Load: High ?" in out
     out = rig.say("reading is easy", [{"demand": "low"}], intent="change", entry="Read")
-    assert "low demand" in out
+    assert "Load: Low" in out
     assert "?" not in out
 
 
 def test_a_stated_priority_beats_the_guess(rig):
     out = rig.say("read, high priority", [{**READ, "priority": "high"}], priority=(0, 0.3))
-    assert "high priority" in out
+    assert "Priority: High " in out
     assert "?" not in out
 
 
@@ -296,9 +298,16 @@ def test_a_bad_answer_is_retried_then_reported(rig):
     assert rig.store.inbox() == []
 
 
-def test_models_without_a_json_mode_work(rig):
-    rig.no_json_mode = True
+def test_the_cloud_model_is_told_not_to_overthink(rig):
+    rig.say("read", [READ])
+    assert rig.cloud_requests[0]["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize("refused", [{"reasoning_effort"}, {"response_format", "reasoning_effort"}])
+def test_models_that_refuse_a_setting_still_work(rig, refused):
+    rig.refused = refused
     assert "Added Read" in rig.say("read", [READ])
+    assert not refused & rig.cloud_requests[-1].keys()
 
 
 @pytest.mark.parametrize(
