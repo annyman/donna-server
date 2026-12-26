@@ -77,6 +77,32 @@ def _state(rows: dict[str, list[dict]]) -> State:
     )
 
 
+def _key(name: str, row: dict) -> str:
+    if name == "blocks":
+        return json.dumps(row)  # a block has no id, so a changed one is an old one and a new one
+    return str(row["day"] if name == "ends" else row["id"])
+
+
+def _difference(old: dict[str, list[dict]], new: dict[str, list[dict]]) -> dict:
+    """What a change did: per table, the rows that came, went, or have other values."""
+    changes = {}
+    for name in _KINDS:
+        before = {_key(name, row): row for row in old.get(name, [])}
+        after = {_key(name, row): row for row in new[name]}
+        found = {
+            "added": [row for key, row in after.items() if key not in before],
+            "removed": [row for key, row in before.items() if key not in after],
+            "changed": {
+                key: {c: [before[key].get(c), v] for c, v in row.items() if before[key].get(c) != v}
+                for key, row in after.items()
+                if key in before and before[key] != row
+            },
+        }
+        if found := {kind: rows for kind, rows in found.items() if rows}:
+            changes[name] = found
+    return changes
+
+
 class Store:
     def __init__(self, path: Path | str):
         if path != ":memory:":
@@ -108,6 +134,12 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS inbox"
                 " (id INTEGER PRIMARY KEY AUTOINCREMENT, typed_at TEXT, sentence TEXT)"
             )
+            # Every change ever made, never shortened, for learning from later.
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS log"
+                " (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, action TEXT, sentence TEXT,"
+                " changes TEXT)"
+            )
             self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _transaction(self):
@@ -137,6 +169,17 @@ class Store:
             )
         self.db.execute("UPDATE meta SET version = version + 1")
 
+    def _record(self, action: str, sentence: str | None, new: dict[str, list[dict]]) -> None:
+        """Log a change. The first entry holds the whole calendar, as there's nothing before it."""
+        started = self.db.execute("SELECT 1 FROM log LIMIT 1").fetchone()
+        # Read through the classes, so both sides are written the same way.
+        old = _rows(_state(self._read())) if started else {}
+        if changes := _difference(old, new):
+            self.db.execute(
+                "INSERT INTO log (at, action, sentence, changes) VALUES (?, ?, ?, ?)",
+                (datetime.now().isoformat(), action, sentence, json.dumps(changes)),
+            )
+
     def save(self, state: State, label: str | None = None) -> None:
         """Save the calendar. A label makes the change undoable."""
         with self._transaction():
@@ -152,7 +195,9 @@ class Store:
                     "DELETE FROM history WHERE id <= (SELECT MAX(id) FROM history) - ?",
                     (UNDO_DEPTH,),
                 )
-            self._write(_rows(state))
+            rows = _rows(state)
+            self._record("change" if label else "refresh", label, rows)
+            self._write(rows)
         self.version += 1
         log.debug(
             "saved %d tasks and %d blocks, undo as %r", len(state.tasks), len(state.blocks), label
@@ -164,7 +209,9 @@ class Store:
             row = self.db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 1").fetchone()
             if row is None:
                 return None
-            self._write(_rows(_state(json.loads(row["state"]))))
+            rows = _rows(_state(json.loads(row["state"])))
+            self._record("undo", row["label"], rows)
+            self._write(rows)
             self.db.execute("DELETE FROM history WHERE id = ?", (row["id"],))
         return row["label"]
 

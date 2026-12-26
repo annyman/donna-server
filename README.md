@@ -74,6 +74,9 @@ Another OpenAI-style provider works too: change the address and model in `.env`.
 If a model can't be reached, Donna saves the sentence and tries again the next time you run it.
 Viewing, undo and the lines about breaks and lost time keep working. The calendar is one file, `~/.local/share/donna/donna.db`.
 
+Every change is also kept in a `log` table in that file, with its time and your sentence, so that a
+later version can learn from it. It never leaves your PC.
+
 Reminders appear on the calendar but don't alert you yet.
 
 ## When something looks wrong
