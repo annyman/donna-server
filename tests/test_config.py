@@ -2,7 +2,7 @@ from datetime import date, time
 
 import pytest
 
-from donna.config import ConfigError, load_settings
+from donna.config import ConfigError, load_credentials, load_settings
 
 
 def write(tmp_path, text):
@@ -40,3 +40,14 @@ def test_the_example_file_is_valid():
 def test_mistakes_are_explained(tmp_path, text, message):
     with pytest.raises(ConfigError, match=message):
         load_settings(write(tmp_path, text))
+
+
+def test_the_model_in_env_is_used_and_can_change(tmp_path, monkeypatch):
+    monkeypatch.delenv("DONNA_LLM_MODEL", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "none"))
+    env = tmp_path / ".env"
+    for model in ("one/model", "another-model"):
+        env.write_text(f"DONNA_LLM_MODEL={model}\n")
+        assert load_credentials(tmp_path).llm_model == model
+    env.write_text("DONNA_LLM_MODEL=\n")
+    assert load_credentials(tmp_path).llm_model == "nvidia/nemotron-3.5-lightning"

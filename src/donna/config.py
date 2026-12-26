@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 Window = tuple[time, time]
@@ -112,15 +112,18 @@ def load_settings(path: Path | None = None) -> Settings:
     return settings
 
 
-def load_credentials() -> Credentials:
+def load_credentials(repo: Path = Path(__file__).parents[2]) -> Credentials:
+    """Read on every run, so an edit to .env takes effect straight away."""
     # Real environment variables win, then ~/.config/donna/.env, then the .env in the repo.
-    load_dotenv(config_dir() / ".env")
-    load_dotenv(Path(__file__).parents[2] / ".env")
-    env = os.environ.get
+    sources = [os.environ, dotenv_values(config_dir() / ".env"), dotenv_values(repo / ".env")]
+
+    def setting(name: str, default: str) -> str:
+        return next((source[name].strip() for source in sources if source.get(name)), default)
+
     return Credentials(
-        llm_key=env("DONNA_LLM_API_KEY") or "",
-        llm_url=(env("DONNA_LLM_BASE_URL") or "https://gen.pollinations.ai/v1").rstrip("/"),
-        llm_model=env("DONNA_LLM_MODEL") or "gpt-5.4-nano",
-        ollama_url=(env("DONNA_OLLAMA_URL") or "http://localhost:11434").rstrip("/"),
-        clef_model=env("DONNA_CLEF_MODEL") or "clef-flash",
+        llm_key=setting("DONNA_LLM_API_KEY", ""),
+        llm_url=setting("DONNA_LLM_BASE_URL", "https://gen.pollinations.ai/v1").rstrip("/"),
+        llm_model=setting("DONNA_LLM_MODEL", "nvidia/nemotron-3.5-lightning"),
+        ollama_url=setting("DONNA_OLLAMA_URL", "http://localhost:11434").rstrip("/"),
+        clef_model=setting("DONNA_CLEF_MODEL", "clef-flash"),
     )

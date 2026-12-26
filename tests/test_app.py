@@ -27,6 +27,7 @@ class Rig:
         self.clef = {}  # question name -> answer; unset questions get a safe default
         self.items = [{}]
         self.cloud_status = 200
+        self.no_json_mode = False
         self.cloud_requests = []
         self.clef_requests = []
         self.asker = FakeAsker()
@@ -82,6 +83,8 @@ class Rig:
             raise httpx.ConnectError("offline")
         body = json.loads(request.content)
         self.cloud_requests.append(body)
+        if self.no_json_mode and "response_format" in body:
+            return httpx.Response(400, json={"error": {"message": "response_format?"}})
         content = self.items if isinstance(self.items, str) else json.dumps({"items": self.items})
         if self.cloud_status >= 400:
             error = {"code": "NOPE", "message": "The provider's own reason."}
@@ -291,6 +294,21 @@ def test_a_bad_answer_is_retried_then_reported(rig):
     assert len(rig.cloud_requests) == 2
     assert "Try wording that differently" in out
     assert rig.store.inbox() == []
+
+
+def test_models_without_a_json_mode_work(rig):
+    rig.no_json_mode = True
+    assert "Added Read" in rig.say("read", [READ])
+
+
+@pytest.mark.parametrize(
+    "wrapping",
+    ["```json\n%s\n```", "<think>maybe {this}?</think>\n%s", "Here it is:\n%s\nAnything else?"],
+)
+def test_json_is_found_inside_other_text(rig, wrapping):
+    reply = wrapping % json.dumps({"items": [READ]})
+    assert "Added Read" in rig.say("read", reply)
+    assert len(rig.cloud_requests) == 1
 
 
 def test_ollama_being_off_is_explained_and_the_sentence_kept(rig):

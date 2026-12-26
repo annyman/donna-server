@@ -122,18 +122,10 @@ class Extractor:
     def _complete(self, messages: list[dict]) -> str:
         if not self.credentials.llm_key:
             raise CloudError("There's no cloud model key yet. Add DONNA_LLM_API_KEY to .env.")
-        try:
-            reply = self.client.post(
-                f"{self.credentials.llm_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self.credentials.llm_key}"},
-                json={
-                    "model": self.credentials.llm_model,
-                    "messages": messages,
-                    "response_format": {"type": "json_object"},
-                },
-            )
-        except httpx.HTTPError:
-            raise CloudError("I can't reach the cloud model.") from None
+        body = {"model": self.credentials.llm_model, "messages": messages}
+        reply = self._post({**body, "response_format": {"type": "json_object"}})
+        if reply.status_code in (400, 422):
+            reply = self._post(body)  # not every model has a JSON mode
         if reply.status_code in (401, 403):
             raise CloudError(f"The cloud model refused your key.{_reason(reply)}")
         if reply.status_code == 402:
@@ -146,6 +138,16 @@ class Extractor:
         except (ValueError, KeyError, IndexError, TypeError):
             raise CloudError("The cloud model sent something that isn't a chat reply.") from None
 
+    def _post(self, body: dict) -> httpx.Response:
+        try:
+            return self.client.post(
+                f"{self.credentials.llm_url}/chat/completions",
+                headers={"Authorization": f"Bearer {self.credentials.llm_key}"},
+                json=body,
+            )
+        except httpx.HTTPError:
+            raise CloudError("I can't reach the cloud model.") from None
+
 
 def _reason(reply: httpx.Response) -> str:
     """The provider's own explanation, which is usually more exact than the status code."""
@@ -157,8 +159,9 @@ def _reason(reply: httpx.Response) -> str:
 
 def parse_items(reply: str) -> list[Item]:
     """Check the model's JSON field by field. Raises ValueError with what is wrong."""
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", reply.strip())
-    data = json.loads(text)
+    # Some models think out loud or wrap the JSON in other text, so take just the object.
+    text = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL)
+    data = json.loads(text[text.find("{") : text.rfind("}") + 1])
     raw_items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(raw_items, list) or not raw_items:
         raise ValueError('expected {"items": [...]} with at least one item')
