@@ -42,13 +42,15 @@ from .decide import ALL_TODAY, MAX_ENTRIES, Clef, ClefError, Guess, TooLong, Tra
 from .extract import CloudError, Extractor, Item, Unreadable, parse_duration
 from .model import Series, State, Task, day_end, day_start
 from .store import Store
-from .views import show_change, show_day, show_days, show_moves
+from .sweep import Sweep, read_sweep, span_of
+from .views import day_name, show_change, show_day, show_days, show_moves
 from .when import names_today, read_days
 
 log = logging.getLogger(__name__)
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 MAX_DAYS_SHOWN = 31
+CLOSE_ENOUGH = 0.75  # how alike a name must be to be taken for a task
 # Common requests answered without asking any model, so they work even if Ollama is off.
 PLAIN = {
     "": ("view", "today"),
@@ -151,6 +153,10 @@ class Donna:
             log.debug("read without a model: %s", aside)
             self._aside(aside, sentence)
             return
+        elif sweep := read_sweep(sentence, self.now):
+            log.debug("read without a model: %s", sweep)
+            self._clear(sweep, sentence)
+            return
         else:
             with self._thinking():
                 route = self.clef.route(sentence)
@@ -227,8 +233,13 @@ class Donna:
         for task in subjects:
             blocks = after.blocks_of(task.id, "planned") if task else []
             days |= {b.start.date() for b in blocks[:1]}
-        if _plan_of(before, today) != _plan_of(after, today):
-            days.add(today)
+        changed = sorted(
+            day
+            for day in {b.start.date() for b in [*before.blocks, *after.blocks]}
+            if day >= today and _plan_of(before, day) != _plan_of(after, day)
+        )
+        if today in changed or not days:
+            days |= set(changed[:1])
         for day in sorted(days):
             show_day(self.console, after, day, self.now, self.settings.on(after))
 
@@ -508,13 +519,9 @@ class Donna:
             raise Problem("There's nothing on the calendar that fits.")
         words = set(re.findall(r"\w+", sentence.lower())) or {""}
 
-        def likeness(task: Task) -> float:
-            """How much of the title appears in the sentence, allowing for typos."""
-            title = re.findall(r"\w+", task.title.lower())
-            scores = [max(SequenceMatcher(None, a, b).ratio() for b in words) for a in title]
-            return sum(scores) / len(scores) if scores else 0
-
-        ranked = sorted(enumerate(tasks), key=lambda pair: (-likeness(pair[1]), pair[0]))
+        ranked = sorted(
+            enumerate(tasks), key=lambda pair: (-_likeness(pair[1].title, words), pair[0])
+        )
         shortlist = {
             f"entry_{task.id}": self._describe(task, state) for _, task in ranked[:MAX_ENTRIES]
         }
@@ -539,6 +546,8 @@ class Donna:
         return f"{title}, {start:%a %-d %b %-I:%M %p}{near}"
 
     def _change(self, sentence: str, typed_at: datetime, whole_series: bool) -> None:
+        if re.search(r"\beverything\b|\ball (?:my |the )?(?:tasks|events|plans)\b", sentence, re.I):
+            raise Problem("I can only change one task at a time. Try naming it.")
         calendar = self._calendar()
         just_over = [
             t
@@ -584,6 +593,75 @@ class Donna:
             self.console.print(f"Stopped every [bold]{escape(title)}[/bold] from now on.")
         else:
             self._finish("Cancelled", calendar.cancel(task.id), sentence)
+
+    def _clear(self, sweep: Sweep | str, sentence: str) -> None:
+        """Cancel many things at once, as one undoable change."""
+        if isinstance(sweep, str):
+            raise Problem(
+                f"I didn't clear anything, because I didn't understand \"{sweep}\"."
+                ' Try "clear everything after 3 tomorrow".'
+            )
+        calendar = self._calendar()
+        state = calendar.state
+        start, end = span_of(sweep, self.now)
+        named = [b for b in (sweep.after, sweep.before) if isinstance(b, str)]
+        if named and not sweep.day_named:  # the day is the one that thing is on
+            blocks = self._named(named[0], state, day_start(self.now.date()), None)
+            sweep.first = sweep.last = blocks[0].start.date()
+            start, end = span_of(sweep, self.now)
+        whole_days = day_start(sweep.first), end
+        said = []
+        if sweep.after:
+            if isinstance(sweep.after, str):
+                moment = self._named(sweep.after, state, *whole_days)[-1].end
+            else:
+                moment = datetime.combine(sweep.first, sweep.after)
+            start = max(start, moment)
+            said.append(f"after {moment:%-I:%M %p}")
+        if sweep.before is not None:
+            if isinstance(sweep.before, str):
+                moment = self._named(sweep.before, state, *whole_days)[0].start
+            else:
+                moment = datetime.combine(sweep.last, sweep.before)
+                if sweep.before == time():
+                    moment = end
+            end = min(end, moment)
+            said.append(f"before {moment:%-I:%M %p}")
+        keep = {
+            block.task_id for name in sweep.kept for block in self._named(name, state, *whole_days)
+        }
+        under_way = not sweep.after and sweep.first <= self.now.date()
+        outcome = calendar.clear(start, end, keep, under_way)
+        day = day_name(sweep.first, self.now.date())
+        if sweep.last > sweep.first:
+            day += f" to {sweep.last:%a %-d %b}"
+        titles = escape(", ".join(outcome.cleared))
+        self.console.print(f"Cleared {' '.join([day, *said])}: [bold]{titles}[/bold].")
+        outcome.moved = [m for m in outcome.moved if m.task.status in ("active", "waiting")]
+        self._finish("", outcome, sentence)
+        if not outcome.moved:
+            self.console.print('  To take this back: donna "undo"', style="dim")
+
+    def _named(self, name: str, state: State, start: datetime, end: datetime | None):
+        """The blocks of the thing with this name in a stretch of time, on its first day there."""
+        blocks = sorted(
+            (
+                b
+                for b in state.blocks
+                if b.state != "missed"
+                and b.start >= start
+                and (end is None or b.start < end)
+                and state.tasks[b.task_id].status in ("active", "waiting", "done")
+            ),
+            key=lambda b: b.start,
+        )
+        words = set(re.findall(r"\w+", name))
+        scores = {b.task_id: _likeness(state.tasks[b.task_id].title, words) for b in blocks}
+        best = max(scores.values(), default=0)
+        if best < CLOSE_ENOUGH:
+            raise Problem(f"I didn't clear anything, because I couldn't find {name} then.")
+        found = [b for b in blocks if scores[b.task_id] == best]
+        return [b for b in found if b.start.date() == found[0].start.date()]
 
     def _done(self, sentence: str, typed_at: datetime, whole_series: bool) -> None:
         calendar = self._calendar()
@@ -631,6 +709,15 @@ class Donna:
         outcome = Outcome(calendar.state, None, moves_between(original, calendar.state), notes)
         self.console.print("No problem. Here's the new plan:")
         self._finish("", outcome, sentence)
+
+
+def _likeness(title: str, words: set[str]) -> float:
+    """How much of the title appears among the words, allowing for typos."""
+    scores = [
+        max(SequenceMatcher(None, part, word).ratio() for word in words)
+        for part in re.findall(r"\w+", title.lower())
+    ]
+    return sum(scores) / len(scores) if scores else 0
 
 
 def _plan_of(state: State, day: date) -> list[tuple]:

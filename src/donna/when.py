@@ -50,6 +50,14 @@ def read_days(sentence: str, today: date) -> tuple[date, date] | None:
     return found, found
 
 
+def find_date(sentence: str, today: date) -> tuple[date, str] | None:
+    """The one date a sentence names, such as "4th jan", with the words that name it."""
+    found = list(_DATE.finditer(sentence.lower()))
+    if len(found) != 1 or not (day := _read_date(found[0], today)):
+        return None
+    return day, found[0][0]
+
+
 def names_today(sentence: str, today: date) -> bool:
     """Whether the sentence itself says today, so that the task must not overflow."""
     text = sentence.lower()

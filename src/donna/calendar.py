@@ -98,6 +98,7 @@ class Outcome:
     task: Task | None = None
     moved: list[Moved] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    cleared: list[str] = field(default_factory=list)  # titles
 
 
 def refresh(state: State, now: datetime, settings: Settings) -> list[str]:
@@ -541,6 +542,42 @@ class Calendar:
         self.state.tasks[task_id].status = "cancelled"
         self._drop_planned(task_id)
         return self._replan(task_id)
+
+    def clear(self, start: datetime, end: datetime, keep=(), under_way=False) -> Outcome:
+        """Cancel everything that starts between two times, and what is on now if asked to.
+
+        Work on a long task that is planned outside these times stays.
+        """
+        cleared = {}
+        for block in list(self.state.blocks):
+            task = self.state.tasks[block.task_id]
+            starts = start <= block.start < end or (under_way and block.start < self.now)
+            if block.state != "planned" or not starts or task.id in keep or task.kind == "break":
+                continue
+            cleared[task.id] = task
+            if task.fixed_start:
+                self._drop_planned(task.id)
+                continue
+            effort = block.effort
+            if block.start < self.now:
+                effort -= cut(self.state, block, self.now, self.settings)
+            else:
+                self.state.blocks.remove(block)
+            task.duration -= effort
+        for task in self.state.tasks.values():
+            due = task.fixed_start
+            if task.kind == "reminder" and task.status == "active" and task.id not in keep:
+                if start <= due < end:
+                    cleared[task.id] = task
+        if not cleared:
+            raise Problem("There's nothing to clear then.")
+        for task in cleared.values():
+            if task.fixed_start or self.state.remaining(task) <= 0:
+                worked = any(b.credit for b in self.state.blocks_of(task.id))
+                task.status = "done" if worked else "cancelled"
+        outcome = self._replan(None)
+        outcome.cleared = sorted({task.title for task in cleared.values()})
+        return outcome
 
     def cancel_series(self, series_id: int) -> Outcome:
         self.state.series[series_id].active = False

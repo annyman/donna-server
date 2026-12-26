@@ -27,6 +27,7 @@ Tell Donna what you want in your own words:
   donna "didn't finish physics"
   donna "what's on thursday?"
   donna "show me the week of 4 jan"
+  donna "clear everything after lunch tomorrow"
   donna "undo"
 
 When the day doesn't go to plan:

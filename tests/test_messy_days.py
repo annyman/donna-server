@@ -141,6 +141,10 @@ def act(world, rng, step):
         world.do("missed", rng.choice(started), fraction=rng.choice([0, 0, 0.5]))
     elif roll < 0.84:
         world.do("done", rng.choice(tasks).id)
+    elif roll < 0.86:
+        start = world.now + timedelta(minutes=rng.randint(0, 600))
+        end = start + timedelta(minutes=rng.randint(30, 900))
+        world.do("clear", start, end, under_way=rng.random() < 0.3)
     elif roll < 0.88:
         world.do("cancel", rng.choice(tasks).id)
     elif roll < 0.95:

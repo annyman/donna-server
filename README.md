@@ -10,6 +10,7 @@ donna "move gym to 7"
 donna "didn't finish physics"
 donna "what's on thursday?"
 donna "show me the week of 4 jan"
+donna "clear everything after 3 tomorrow, except gym"
 donna "undo"
 ```
 

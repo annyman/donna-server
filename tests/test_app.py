@@ -577,3 +577,78 @@ def test_only_one_thing_done(rig):
     out = rig.say("i only did drawing", entry="Drawing")
     assert "2:00 PM - 3:10 PM" in out
     assert [t.status for t in rig.store.load().tasks.values()] == ["active", "done"]
+
+
+def sunday(rig):
+    """The day from a real report."""
+    rig.now = MONDAY - timedelta(days=2) + timedelta(hours=14)
+    for title, start, minutes in [
+        ("special classes", "09:00", 240),
+        ("meeting", "13:30", 30),
+        ("playing pool", "14:15", 60),
+        ("draw", "19:20", 20),
+    ]:
+        item = {"title": title, "date": "2026-12-27", "start_time": start}
+        rig.say(title, [{**item, "duration_minutes": minutes}])
+    rig.clef = rig.cloud_status = None
+
+
+def planned(rig):
+    state = rig.store.load()
+    return [state.tasks[b.task_id].title for b in state.blocks]
+
+
+def test_clearing_after_something_keeps_that_thing(rig):
+    sunday(rig)
+    out = rig.say("clear everything after special classes tomorrow")
+    assert "after 1:00 PM: Draw, Meeting, Playing pool." in out
+    assert "off the calendar" not in out  # said once is enough
+    assert planned(rig) == ["Special classes"]
+    assert "Special classes" in out.split("Tomorrow, Sun 27 Dec\n")[1]  # the new timetable
+    rig.say("undo")
+    assert len(planned(rig)) == 4
+
+
+def test_clearing_with_exceptions(rig):
+    sunday(rig)
+    rig.say("clear tomorrow except the meeting and drwa")
+    assert sorted(planned(rig)) == ["Draw", "Meeting"]
+
+
+@pytest.mark.parametrize(
+    "sentence", ["clear everything after yoga tomorrow", "clear everything boring tomorrow"]
+)
+def test_an_unclear_sweep_clears_nothing(rig, sentence):
+    sunday(rig)
+    assert "I didn't clear anything" in rig.say(sentence)
+    assert len(planned(rig)) == 4
+
+
+def test_clearing_drops_only_the_parts_in_that_time(rig):
+    rig.say("model 4h", [{"title": "model", "duration_minutes": 240}])
+    rig.say("clear everything after 11 today")
+    state = rig.store.load()
+    assert [(b.start.hour, b.effort) for b in state.blocks] == [(9, 120)]
+    assert state.tasks[1].duration == 120
+
+
+def test_clearing_today_stops_what_is_under_way(rig):
+    rig.say("read", [READ])
+    rig.now += timedelta(minutes=30)
+    rig.say("clear my day")
+    state = rig.store.load()
+    assert state.tasks[1].status == "done" and state.blocks[0].credit == 25
+
+
+def test_cancelling_shows_the_day_it_was_on(rig):
+    sunday(rig)
+    rig.clef = {}
+    out = rig.say("cancel the meeting", intent="cancel", entry="Meeting")
+    assert "Tomorrow, Sun 27 Dec\n" in out
+
+
+def test_moving_everything_is_refused(rig):
+    sunday(rig)
+    rig.clef = {}
+    out = rig.say("move everything tomorrow to monday", intent="change", entry="Special")
+    assert "one task at a time" in out and len(planned(rig)) == 4

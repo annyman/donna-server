@@ -46,6 +46,8 @@ High, so nothing waits for ever.
 
 ## Changes during the day
 
+- **Clearing** cancels everything that starts in the time you name, as one change. It drops a long
+  task's parts in that time, and keeps its other parts. If any words are unclear, nothing is cleared.
 - After every change the whole pool is arranged again from nothing. Only the task under way and what
   starts within 30 minutes stay.
 - **A meal or break** pauses the task under way and moves the rest back. Without a length, everything
