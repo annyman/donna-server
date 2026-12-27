@@ -248,11 +248,13 @@ class _Layout:
     def _rank(self, task: Task):
         """Smaller goes first: urgent, then the nearest limit, then priority."""
         limit = limit_of(task, self.now)
+        wanted = task.wanted and task.wanted > self.now
         if task.urgent:
             return 0, self.now, 0
         if limit:
-            return 1, limit, -self.priority[task.id]
-        if task.wanted and task.wanted > self.now:
+            # Among equals, one with a time in mind goes first, so the others fit around it.
+            return 1, limit, -self.priority[task.id] - (10 if wanted else 0)
+        if wanted:
             return 2, task.wanted, 0
         return 3, datetime.max, -self.priority[task.id]
 

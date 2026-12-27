@@ -48,6 +48,7 @@ before 12:00, "afternoon" is 12:00 to 17:00, "evening" is 17:00 to 22:00
 "demand": "low", "medium" or "high", only if they say how hard or draining it is, or \
 what its load is
 "unbreakable": true if they say it must be done in one go, false if they say it can be split
+"movable": true if they say its time is flexible or it can be moved. Still give the start_time
 "max_part_minutes": whole number, the longest they want to do at a time, such as "max 1h at a time"
 "done_fraction": 0 to 1, how much of it they say they did
 "remaining_minutes": whole number, how much time they say is left
@@ -57,7 +58,7 @@ Example, if today were Monday 2026-03-02 and the sentence were "read from 5pm fo
 {{"items": [{{"title": "Read", "date": null, "start_time": "17:00", "after_time": null, \
 "before_time": null, "duration_minutes": 45, "deadline_date": null, "deadline_time": null, \
 "repeat_days": null, "repeat_until": null, "priority": null, "demand": null, "unbreakable": null, \
-"max_part_minutes": null, "done_fraction": null, "remaining_minutes": null, \
+"movable": null, "max_part_minutes": null, "done_fraction": null, "remaining_minutes": null, \
 "extra_minutes": null}}]}}
 
 The same thing on several days is always one object. In that example, "for the next 3 days, not \
@@ -110,6 +111,7 @@ class Item:
     priority: int | None = None
     demand: int | None = None
     unbreakable: bool | None = None
+    movable: bool | None = None  # the start time is only a wish
     max_part_minutes: int | None = None
     done_fraction: float | None = None
     remaining_minutes: int | None = None
@@ -125,10 +127,12 @@ class Extractor:
         items = [i for i in self._extract(sentence, now, ADD_TASK) if i.title]
         if not items:
             raise Unreadable("I couldn't find a task in that. Try naming what you want to do.")
-        return merge_repeats([heed_bounds(item, sentence) for item in items])
+        items = merge_repeats([heed_bounds(item, sentence) for item in items])
+        return heed_movable(items, sentence)
 
     def changes(self, sentence: str, now: datetime) -> Item:
-        return heed_bounds(self._extract(sentence, now, CHANGE_TASK)[0], sentence)
+        item = heed_bounds(self._extract(sentence, now, CHANGE_TASK)[0], sentence)
+        return heed_movable([item], sentence)[0]
 
     def days(self, sentence: str, now: datetime) -> tuple[date, date] | None:
         """The first and last day someone asks to see, or None if they don't say."""
@@ -277,6 +281,24 @@ def heed_bounds(item: Item, sentence: str) -> Item:
     if says(_BEFORE):
         return replace(item, start_time=None, before_time=start)
     return item
+
+
+_MOVABLE = re.compile(
+    r"(?<!not )(?<!n't )\b(?:movable|moveable|flexible|pre-?emptive|pre-?emptible)\b"
+    r"|\b(?:can|could|may) (?:be )?(?:moved?|shift(?:ed)?)\b"
+    r"|\b(?:not|isn't|isnt|doesn't have to be) fixed\b"
+)
+
+
+def heed_movable(items: list[Item], sentence: str) -> list[Item]:
+    """Make sure "movable" is heard. It is about the last task named before it."""
+    text = sentence.lower().replace("’", "'")
+    items = list(items)
+    for found in _MOVABLE.finditer(text):
+        named = [text.rfind((item.title or "").lower(), 0, found.start()) for item in items]
+        last = named.index(max(named))
+        items[last] = replace(items[last], movable=True)
+    return items
 
 
 def merge_repeats(items: list[Item]) -> list[Item]:
@@ -438,13 +460,14 @@ _READERS = {
     "priority": _read_level,
     "demand": _read_level,
     "unbreakable": _read_boolean,
+    "movable": _read_boolean,
     "max_part_minutes": _read_minutes,
     "done_fraction": _read_fraction,
     "remaining_minutes": _read_minutes,
     "extra_minutes": _read_minutes,
 }
 # Safe to do without: clef-flash guesses these instead.
-_OPTIONAL = {"priority", "demand", "unbreakable", "max_part_minutes"}
+_OPTIONAL = {"priority", "demand", "unbreakable", "movable", "max_part_minutes"}
 
 _DURATION = re.compile(
     r"^(?:(?P<h>\d+(?:\.\d+)?)\s*h[a-z]*)?\s*(?:and\s*)?"

@@ -73,6 +73,7 @@ class Change:
     demand: int | None = None
     splittable: bool | None = None
     max_part: int | None = None
+    movable: bool | None = None
     days: list[int] | None = None  # for a whole series
     until: date | None = None
 
@@ -321,10 +322,12 @@ class Calendar:
 
     def add(self, task: Task, urgent: bool = False) -> Outcome | None:
         """Place a new task. None means the user chose not to add it."""
-        if task.fixed_start and task.fixed_start < self.now:
-            raise Problem(f"{task.fixed_start:%a %-d %b %-I:%M %p} has already passed.")
+        start = task.fixed_start or task.wanted
+        if start and start < self.now:
+            raise Problem(f"{start:%a %-d %b %-I:%M %p} has already passed.")
         task.id = self.state.next_task_id()
-        first = task.not_before.date() if task.not_before else self.now.date()
+        first = task.not_before or task.wanted or self.now
+        first = first.date()
         task.pool_since = max(first, self.now.date())
         self.state.tasks[task.id] = task
         if urgent and not task.fixed_start:
@@ -415,6 +418,10 @@ class Calendar:
                 for b in self.state.blocks
                 if b.task_id != task_id or b.state != "planned" or b.start < self.now
             ]
+        if change.movable and task.fixed_start:
+            if any(b.start < self.now for b in self.state.blocks_of(task_id)):
+                raise Problem(f"{task.title} has already started, so it stays where it is.")
+            self._free_to_move(self.state, task_id)
         if change.duration and self.state.remaining(task) <= 0:
             return self.done(task_id)
         if change.extra:
@@ -509,6 +516,8 @@ class Calendar:
             series.start = None
         elif change.start:
             series.after = series.before = None
+        if change.movable and series.start:
+            series.after, series.start = series.start, None
         if change.day and not change.days:
             series.days = [change.day.weekday()]
         self._remove_upcoming(series_id)
@@ -889,6 +898,9 @@ class Calendar:
         task = state.tasks[task_id]
         task.wanted, task.fixed_start = task.fixed_start, None
         task.pool_since = max(task.wanted.date(), self.now.date())
+        if task.series_id:  # a repeat never leaves its day
+            task.not_before = day_start(task.wanted.date())
+            task.not_after = day_end(task.wanted.date())
         state.blocks = [b for b in state.blocks if b.task_id != task_id]
 
     def _fixed_ways_out(self, new: Task, others: list[Task], names: str) -> list[Option]:

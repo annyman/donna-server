@@ -8,6 +8,8 @@ a start time wait in a pool, and Donna arranges the pool through the day.
 - **Fixed:** you gave an exact start, such as "at 1". Donna never moves or splits it.
 - **Pre-emptive:** everything else, including "after 1". Donna can move and split it. If you say "in
   one go", it can move but isn't split.
+- **"At 1:30, but movable"** is pre-emptive. It gets 1:30 if it can, else later that day, else
+  earlier. A repeat goes at that time or later.
 - Only you can turn one into the other. If two fixed tasks clash, Donna asks which one becomes
   pre-emptive, or which to drop.
 

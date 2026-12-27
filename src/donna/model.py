@@ -36,7 +36,7 @@ class Task:
     pool_since: date | None = None  # the first day it could have been done
     urgent: bool = False
     resume: bool = False  # it was interrupted, so it goes on next
-    wanted: datetime | None = None  # the time it had before something else took it
+    wanted: datetime | None = None  # the time it should have if possible
     confirmed: bool = False  # the user said it was done, so it is never taken back
     open: bool = False  # a break that lasts until the user is back
     guesses: list[str] = field(default_factory=list)

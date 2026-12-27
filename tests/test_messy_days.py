@@ -106,6 +106,8 @@ def random_task(world, rng):
     elif kind < 0.45:
         values["not_before"] = day_start(day)
         values["not_after"] = day_start(day) + timedelta(days=1)
+    if "fixed_start" in values and rng.random() < 0.3:  # "at 5, but movable"
+        values["wanted"] = values.pop("fixed_start")
     if kind >= 0.2 and rng.random() < 0.25:
         values["after"] = time(rng.randint(10, 17))
     if rng.random() < 0.15 and values["splittable"]:
@@ -176,6 +178,7 @@ def _act(world, rng, step):
                 Change(after=time(15)),
                 Change(day=world.now.date() + timedelta(days=1)),
                 Change(max_part=60),
+                Change(movable=True),
             ]
         )
         task_id = rng.choice(tasks + [world.state.tasks[i] for i in started]).id

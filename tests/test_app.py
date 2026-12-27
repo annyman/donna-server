@@ -13,7 +13,7 @@ from rich.console import Console
 from donna.app import Donna
 from donna.config import Credentials, Settings
 from donna.decide import Clef
-from donna.extract import Extractor, Item, heed_bounds, parse_duration
+from donna.extract import Extractor, Item, heed_bounds, heed_movable, parse_duration
 from donna.store import Store
 
 CREDENTIALS = Credentials(
@@ -728,3 +728,59 @@ def test_only_the_user_can_make_a_task_unsplittable(rig):
     assert "Pre-emptive" in rig.say("film 2h30", [film], splittable=False)
     out = rig.say("film 2h30 in one go", [{**film, "unbreakable": True}])
     assert "Can move, but not split" in out
+
+
+EXERCISE = {"title": "exercise", "duration_minutes": 60, "start_time": "13:30"}
+
+
+def test_a_movable_task_gets_its_time_until_something_fixed_needs_it(rig):
+    out = rig.say("exercise at 1:30 pm but keep it as movable", [EXERCISE])
+    assert "1:30 PM - 2:40 PM" in out
+    assert "Pre-emptive" in out
+    rig.say(
+        "model 6h high priority", [{"title": "model", "duration_minutes": 360, "priority": "high"}]
+    )
+    state = rig.store.load()
+    exercise = next(t for t in state.tasks.values() if t.title == "Exercise")
+    assert [f"{b.start:%H:%M}" for b in state.blocks_of(exercise.id)] == ["13:30"]
+    rig.say("call at 2", [{"title": "call", "duration_minutes": 30, "start_time": "14:00"}])
+    assert not rig.asker.asked
+    state = rig.store.load()
+    assert [f"{b.start:%H:%M}" for b in state.blocks_of(exercise.id)] == ["14:45"]
+
+
+def test_a_movable_task_on_a_named_day_keeps_its_time_among_equals(rig):
+    day = {"date": "2026-12-29"}
+    rig.say(
+        "model tomorrow 6h",
+        [{"title": "model", "duration_minutes": 360, "priority": "high", **day}],
+    )
+    out = rig.say("exercise at 1:30 pm tomorrow but movable", [{**EXERCISE, **day}])
+    assert "Tomorrow, Tue 29 Dec, 1:30 PM - 2:40 PM" in out
+
+
+def test_a_fixed_task_can_be_made_movable_later(rig):
+    rig.say("exercise at 1:30", [EXERCISE])
+    out = rig.say(
+        "make exercise movable",
+        [{"title": None, "movable": None}],
+        intent="change",
+        entry="Exercise",
+    )
+    assert "Pre-emptive" in out
+    assert "1:30 PM - 2:40 PM" in out
+
+
+@pytest.mark.parametrize(
+    "sentence, movable",
+    [
+        ("gym at 7, exercise at 1:30 but movable", [None, True]),
+        ("gym at 7 but it can be moved, exercise at 1:30", [True, None]),
+        ("gym at 7, exercise at 1:30, not movable", [None, None]),
+        ("gym at 7, exercise at 1:30, can't be moved", [None, None]),
+        ("gym at 7 and exercise at 1:30", [None, None]),
+    ],
+)
+def test_movable_is_about_the_task_before_it(sentence, movable):
+    items = heed_movable([Item(title="Gym"), Item(title="Exercise")], sentence)
+    assert [i.movable for i in items] == movable

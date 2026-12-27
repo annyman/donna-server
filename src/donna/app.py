@@ -360,6 +360,8 @@ class Donna:
                 return None
 
         if item.repeat_days:
+            if item.movable and values.get("kind") != "reminder" and item.start_time:
+                item.after_time, item.start_time = item.start_time, None
             series = Series(
                 0,
                 days=item.repeat_days,
@@ -376,7 +378,11 @@ class Donna:
                 item.date = None  # the model filled it in, so the task may overflow
             task = Task(0, deadline=self._deadline(item), **values)
             self._set_time(task, item, typed_at)
-            urgent = bool(traits.urgent.value) and not task.fixed_start
+            if item.movable and task.kind == "task" and task.fixed_start:
+                task.wanted, task.fixed_start = task.fixed_start, None
+                if item.date:
+                    task.not_before, task.not_after = day_start(item.date), day_end(item.date)
+            urgent = bool(traits.urgent.value) and not (task.fixed_start or task.wanted)
             outcome = calendar.add(task, urgent=urgent)
         if outcome is None:
             self.console.print(f"{escape(item.title)} was not added. Nothing was changed.")
@@ -573,6 +579,7 @@ class Donna:
             demand=item.demand,
             splittable=None if item.unbreakable is None else not item.unbreakable,
             max_part=item.max_part_minutes,
+            movable=item.movable or None,
             days=item.repeat_days,
             until=item.repeat_until,
         )

@@ -17,7 +17,8 @@ donna "undo"
 On its own, `donna` shows today.
 
 A task "at 6" is **fixed**: Donna never moves or splits it. Every other task is **pre-emptive**: it
-goes into a pool that Donna moves and splits to fit around the fixed ones. So you can wake
+goes into a pool that Donna moves and splits to fit around the fixed ones. Say "at 6 but movable" to
+get 6 only if it fits. So you can wake
 up, list everything, and get a timetable:
 
 ```
