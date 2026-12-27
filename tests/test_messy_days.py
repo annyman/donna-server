@@ -11,6 +11,7 @@ import pytest
 from donna.calendar import Change, Problem, open_break
 from donna.model import HIGH, LOW, MEDIUM, Series, day_start, minutes_between
 from donna.scheduler import in_pool, limit_of, rebuild
+from donna.store import Store
 
 SEEDS = int(os.environ.get("DONNA_MESSY_DAYS", 150))
 FIRST = int(os.environ.get("DONNA_MESSY_FROM", 0))  # to try schedules not tried before
@@ -223,3 +224,86 @@ def test_messy_days_break_no_rule(world, seed):
                 b.task_id == away.id or world.state.tasks[b.task_id].fixed_start for b in ahead
             )
     assert minutes_between(world.at(0), world.now) >= 0
+
+
+@pytest.mark.parametrize("seed", range(FIRST + 500_000, FIRST + 500_000 + max(SEEDS // 5, 1)))
+def test_messy_days_through_the_server(seed, tmp_path):
+    """The same rules hold for forms and buttons, and a preview never changes anything."""
+    from test_server import Client
+
+    rng = random.Random(seed)
+    client = Client(tmp_path / "donna.db")
+    for step in range(25):
+        client.rig.now += timedelta(minutes=rng.choice([0, 5, 20, 45, 120]))
+        plan = client.plan(days=3)
+        tasks = [b["task"] for d in plan["days"] for b in d["blocks"] if b["when"] != "past"]
+        tasks = [t for t in tasks if t["kind"] == "task"]
+        body = _button(rng, client.rig.now, tasks, step)
+        if body["action"] in ("add", "edit", "move", "pin", "unpin", "cancel", "more", "done"):
+            before = Store(client.path).load()
+            client.post("preview", {"change": body, "days": 2})
+            assert Store(client.path).load() == before, "a preview changed something"
+        reply = client.post("do", body)
+        while reply["status"] == "question":
+            options = reply["question"]["options"]
+            answer = rng.choice([None, *range(len(options))]) if options else None
+            reply = client.post("answer", {"id": reply["question"]["id"], "answer": answer})
+        now, state = client.rig.now, Store(client.path).load()
+        planned = sorted(
+            (b for b in state.blocks if b.state == "planned"), key=lambda b: (b.start, b.end)
+        )
+        for one, two in zip(planned, planned[1:], strict=False):
+            assert one.end <= two.start, f"overlap after {body}"
+        for task in state.tasks.values():
+            if task.kind == "task" and task.status == "active":
+                assert state.unplanned(task) == 0, f"{task.title} lost time after {body}"
+                if task.fixed_start:
+                    starts = {b.start for b in state.blocks_of(task.id, "planned")}
+                    assert starts <= {task.fixed_start}, f"a fixed task moved after {body}"
+        assert client.plan()["now"] == now.isoformat(timespec="minutes")
+
+
+def _button(rng, now, tasks, step):
+    roll = rng.random()
+    day = (now + timedelta(days=rng.randint(0, 2))).date()
+    clock = f"{rng.randint(8, 20):02}:{rng.choice([0, 15, 30, 45]):02}"
+    if roll < 0.4 or not tasks:
+        form = {"title": f"T{step}", "minutes": rng.randrange(10, 300, 5)}
+        form["priority"], form["load"] = rng.randint(1, 3), rng.randint(1, 3)
+        form["split"] = rng.random() < 0.8
+        if rng.random() < 0.3:
+            form["date"] = day.isoformat()
+        if rng.random() < 0.4:
+            form["time"], form["fixed"] = clock, rng.random() < 0.6
+        if rng.random() < 0.15:
+            form["repeat"] = rng.sample(range(7), 3)
+        if rng.random() < 0.15:
+            form["deadline_date"] = (day + timedelta(days=1)).isoformat()
+        return {"action": "add", "tasks": [form]}
+    task = rng.choice(tasks)
+    if roll < 0.55:
+        return {"action": "move", "id": task["id"], "to": f"{day}T{clock}"}
+    if roll < 0.7:
+        change = rng.choice(
+            [
+                {"minutes": rng.randrange(10, 300, 5)},
+                {"title": "Renamed"},
+                {"fixed": True, "time": clock},
+                {"fixed": False, "time": None},
+                {"after": "14:00"},
+                {"priority": 3, "split": False},
+                {"date": day.isoformat()},
+                {"date": None},
+            ]
+        )
+        return {
+            "action": "edit",
+            "id": task["id"],
+            "set": change,
+            "every": bool(task["series"]) and rng.random() < 0.3,
+        }
+    if roll < 0.78:
+        return {"action": "unpin" if task["fixed"] else "pin", "id": task["id"]}
+    action = rng.choice(["cancel", "done", "missed", "more", "break", "back", "undo"])
+    minutes = rng.choice([10, 30]) if action in ("more", "break") else None
+    return {"action": action, "id": task["id"], "minutes": minutes}

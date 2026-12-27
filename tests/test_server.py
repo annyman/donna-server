@@ -1,0 +1,567 @@
+"""The server from outside: HTTP requests in, JSON out, with stand-ins for the models."""
+
+import asyncio
+import subprocess
+from datetime import datetime, timedelta
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+from test_app import CREDENTIALS, Rig
+
+from donna.config import Settings
+from donna.server import main as server_main
+from donna.server.desk import Desk
+from donna.server.web import Changes, create_app
+from donna.store import Store
+
+
+class Client:
+    def __init__(self, path):
+        self.rig = Rig()
+        self.heard = httpx.Response(200, json={"text": " Gym at six. "})
+        self.sounds = []
+        self.path = path
+        self.desk = Desk(
+            path,
+            clock=lambda: self.rig.now,
+            settings=Settings,
+            credentials=lambda: CREDENTIALS,
+            ollama=httpx.Client(transport=httpx.MockTransport(self.rig._ollama)),
+            cloud=httpx.Client(transport=httpx.MockTransport(self._cloud)),
+        )
+        app = create_app(self.desk, {"pc.tail.ts.net"})
+        self.http = TestClient(app, base_url="http://localhost:4747")
+
+    def _cloud(self, request):
+        if request.url.path.endswith("/audio/transcriptions"):
+            self.sounds.append(request)
+            return self.heard
+        return self.rig._cloud(request)
+
+    def post(self, path, body, status=200):
+        reply = self.http.post(f"/api/{path}", json=body)
+        assert reply.status_code == status, reply.text
+        return reply.json()
+
+    def do(self, action, status="done", **values):
+        reply = self.post("do", {"action": action, **values})
+        assert reply["status"] == status, reply
+        return reply
+
+    def answer(self, reply, value, status="done"):
+        reply = self.post("answer", {"id": reply["question"]["id"], "answer": value})
+        assert reply["status"] == status, reply
+        return reply
+
+    def add(self, title, minutes=60, status="done", **values):
+        reply = self.do("add", status, tasks=[{"title": title, "minutes": minutes, **values}])
+        return reply["tasks"][0] if status == "done" else reply
+
+    def plan(self, **query):
+        return self.http.get("/api/plan", params=query).json()
+
+    def times(self, day=0, **query):
+        found = self.plan(days=day + 1, **query)["days"][day]["blocks"]
+        return [f"{b['task']['title']} {b['start'][11:]}-{b['end'][11:]}" for b in found]
+
+
+@pytest.fixture
+def client(tmp_path):
+    return Client(tmp_path / "donna.db")
+
+
+# By form
+
+
+def test_adding_with_a_form_uses_no_model(client):
+    client.rig.clef = client.rig.cloud_status = None
+    reply = client.do(
+        "add",
+        tasks=[
+            {"title": "Gym", "minutes": 60, "fixed": True, "time": "13:00"},
+            {"title": "Read", "minutes": 60, "load": 1, "priority": 3},
+        ],
+    )
+    assert reply["changed"]
+    assert len(reply["tasks"]) == 2
+    assert client.times() == ["Read 09:00-10:10", "Gym 13:00-14:00"]
+    task = client.plan()["days"][0]["blocks"][0]["task"]
+    assert (task["load"], task["priority"], task["fixed"], task["guesses"]) == (1, 3, False, [])
+    client.do("undo")  # both were one change
+    assert client.times() == []
+
+
+def test_a_time_on_a_pre_emptive_task_is_only_a_wish(client):
+    client.add("Read", time="13:00")
+    assert client.times() == ["Read 13:00-14:10"]
+    client.add("Call", 30, fixed=True, time="13:30")
+    assert client.times() == ["Call 13:30-14:00", "Read 14:15-15:25"]
+
+
+def test_every_option_survives_the_trip(client):
+    form = {
+        "title": "Physics",
+        "kind": "task",
+        "minutes": 180,
+        "fixed": False,
+        "date": "2026-12-29",
+        "time": "14:00",
+        "after": "13:00",
+        "before": "20:00",
+        "priority": 3,
+        "load": 1,
+        "split": True,
+        "max_part": 60,
+        "deadline_date": "2026-12-30",
+        "deadline_time": "18:00",
+        "repeat": [],
+        "repeat_until": None,
+        "guesses": ["load"],
+    }
+    task_id = client.do("add", tasks=[form])["tasks"][0]
+    task = client.http.get(f"/api/tasks/{task_id}").json()
+    assert {name: task[name] for name in form} == form
+
+
+def test_a_repeat_and_a_reminder(client):
+    client.add("Gym", fixed=True, time="18:00", repeat=[0, 2], repeat_until="2027-01-06")
+    client.do("add", tasks=[{"title": "Call mum", "kind": "reminder", "time": "17:00"}])
+    days = client.plan(days=10)["days"]
+    assert [d["date"][8:] for d in days if d["blocks"]] == ["28", "30", "04", "06"]
+    assert [r["title"] for r in days[0]["reminders"]] == ["Call mum"]
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        {},
+        {"title": " "},
+        {"title": "x", "minutes": "60"},
+        {"title": "x", "minutes": True},
+        {"title": "x", "minutes": 60, "fixed": True},
+        {"title": "x", "minutes": 60, "time": "25:00"},
+        {"title": "x", "minutes": 60, "time": "10:00+02:00"},
+        {"title": "x", "minutes": 60, "repeat": [7]},
+        {"title": "x", "minutes": 60, "colour": "red"},
+        {"title": "x", "kind": "reminder"},
+        "x",
+    ],
+)
+def test_nonsense_forms_are_refused(client, form):
+    assert "error" in client.post("do", {"action": "add", "tasks": [form]}, 400)
+    assert client.times() == []
+
+
+@pytest.mark.parametrize("body", [[], {}, {"action": "explode"}, {"action": "_load"}])
+def test_nonsense_actions_are_refused(client, body):
+    client.post("do", body, 400)
+
+
+# Questions
+
+
+def test_a_clash_is_put_to_the_user(client):
+    client.add("Gym", fixed=True, time="13:00")
+    reply = client.add("Meeting", 30, "question", fixed=True, time="13:30")
+    assert reply["question"]["text"] == "Meeting overlaps Gym."
+    assert len(reply["question"]["options"]) == 4
+    assert client.times() == ["Gym 13:00-14:00"]
+    client.answer(reply, 1)
+    assert client.times() == ["Meeting 13:30-14:00", "Gym 14:15-15:25"]
+
+
+def test_no_answer_changes_nothing(client):
+    client.add("Gym", fixed=True, time="13:00")
+    reply = client.add("Meeting", 30, "question", fixed=True, time="13:30")
+    assert not client.answer(reply, None)["changed"]
+    assert client.times() == ["Gym 13:00-14:00"]
+
+
+def test_a_question_can_be_answered_once(client):
+    reply = client.add("Read", None, "question")
+    assert reply["question"]["options"] is None
+    for wrong in (3, True, ["1h"]):
+        client.post("answer", {"id": reply["question"]["id"], "answer": wrong}, 400)
+    client.answer(reply, "1h")
+    client.answer(reply, "1h", "failed")
+    assert client.times() == ["Read 09:00-10:10"]
+
+
+def test_models_are_not_asked_again_after_an_answer(client):
+    client.rig.items = [{"title": "read"}]
+    reply = client.do("say", "question", sentence="read a book")
+    asked = len(client.rig.cloud_requests), len(client.rig.clef_requests)
+    client.answer(reply, "45 min")
+    assert (len(client.rig.cloud_requests), len(client.rig.clef_requests)) == asked
+    assert client.times() == ["Read 09:00-09:55"]
+
+
+def test_a_stale_answer_is_not_used_for_another_question(client):
+    gym = client.add("Gym", fixed=True, time="13:00")
+    reply = client.add("Meeting", 30, "question", fixed=True, time="13:30")
+    client.do("cancel", id=gym)
+    client.add("Dentist", fixed=True, time="13:15")
+    reply = client.answer(reply, 1, "question")
+    assert "Dentist" in reply["question"]["text"]
+
+
+# In words
+
+
+def test_a_sentence(client):
+    client.rig.items = [{"title": "read", "duration_minutes": 60}]
+    reply = client.do("say", sentence="read for an hour")
+    assert reply["changed"]
+    assert any(m.startswith("Added Read: Today") for m in reply["messages"])
+    assert not any("[" in m or 'donna "undo"' in m for m in reply["messages"])
+    assert reply["days"][0]["blocks"][0]["task"]["title"] == "Read"
+    assert client.plan()["undo"] == "read for an hour"
+
+
+def test_looking_at_other_days_changes_nothing(client):
+    reply = client.do("say", sentence="next week")
+    assert len(reply["days"]) == 7
+    assert not reply["changed"]
+
+
+def test_reading_shows_the_tasks_without_adding_them(client):
+    client.rig.items = [
+        {"title": "gym", "duration_minutes": 60, "start_time": "18:00"},
+        {"title": "read", "after_time": "13:00"},
+    ]
+    client.rig.clef = {"intent": "add", "demand": (2, 0.4)}
+    reply = client.do("read", sentence="gym at 6 for 1h and read after 1")
+    gym, read = reply["understood"]
+    assert (gym["title"], gym["fixed"], gym["time"], gym["guesses"]) == (
+        "Gym",
+        True,
+        "18:00",
+        ["load"],
+    )
+    assert (read["minutes"], read["after"], read["fixed"]) == (None, "13:00", False)
+    assert client.times() == []
+    read["minutes"] = 30
+    client.do("add", tasks=[gym, read], sentence="gym at 6 for 1h and read after 1")
+    assert client.times() == ["Read 13:00-13:35", "Gym 18:00-19:00"]
+    blocks = client.plan()["days"][0]["blocks"]
+    assert blocks[1]["task"]["guesses"] == ["load"]
+
+
+def test_reading_acts_on_anything_else(client):
+    client.add("Read")
+    reply = client.do("read", sentence="having lunch now, 40 min")
+    assert reply["changed"]
+    assert client.times() == ["Lunch 09:00-09:40", "Read 09:40-10:50"]
+
+
+def test_a_sentence_waits_for_the_models(client):
+    client.rig.clef = None
+    client.do("say", "failed", sentence="read for an hour")
+    (waiting,) = client.plan()["waiting"]
+    assert waiting["sentence"] == "read for an hour"
+    client.do("waiting", "failed", id=waiting["id"])
+    assert client.plan()["waiting"]
+    client.rig.clef = {"intent": "add"}
+    client.rig.items = [{"title": "read", "duration_minutes": 60}]
+    client.do("waiting", id=waiting["id"])
+    assert not client.plan()["waiting"]
+    assert client.times() == ["Read 09:00-10:10"]
+
+
+# Editing
+
+
+def test_editing_changes_only_what_is_sent(client):
+    task = client.add("Read", time="13:00", load=3)
+    client.do("edit", id=task, set={"title": "Read more", "priority": 3})
+    found = client.http.get(f"/api/tasks/{task}").json()
+    assert (found["title"], found["priority"], found["load"]) == ("Read more", 3, 3)
+    assert client.times() == ["Read more 13:00-14:10"]
+    client.do("edit", id=task, set={"minutes": 30})
+    assert client.times() == ["Read more 13:00-13:35"]
+
+
+def test_null_takes_a_value_away(client):
+    task = client.add("Read", after="15:00", deadline_date="2026-12-29", max_part=40)
+    assert client.times() == ["Read 15:00-15:35", "Read 15:50-16:25"]
+    client.do(
+        "edit",
+        id=task,
+        set={"after": None, "deadline_date": None, "deadline_time": None, "max_part": None},
+    )
+    found = client.http.get(f"/api/tasks/{task}").json()
+    assert (found["after"], found["deadline_date"], found["max_part"]) == (None, None, None)
+    assert client.times() == ["Read 09:00-10:10"]
+
+
+def test_a_task_with_its_time_in_the_past_can_still_be_renamed(client):
+    task = client.add("Read", time="09:00")
+    client.rig.now += timedelta(minutes=30)
+    client.do("edit", id=task, set={"title": "Study"})
+    assert client.times() == ["Study 09:00-10:10"]
+    reply = client.do("edit", "failed", id=task, set={"time": "15:00"})
+    assert "already started" in reply["messages"][0]
+    client.do("edit", id=task, set={"minutes": 90})
+    assert client.times() == ["Study 09:00-10:50"]
+
+
+def test_editing_a_repeat(client):
+    task = client.add("Gym", fixed=True, time="18:00", repeat=[0, 1, 2, 3, 4, 5, 6])
+    client.do("edit", id=task, set={"time": "19:00"})
+    assert client.times() == ["Gym 19:00-20:00"]
+    assert client.times(1) == ["Gym 18:00-19:00"]
+    client.do("edit", id=task + 1, every=True, set={"time": "07:00", "minutes": 30})
+    assert client.times(1) == client.times(5) == ["Gym 07:00-07:30"]
+    client.do(
+        "edit",
+        id=client.plan(days=2)["days"][1]["blocks"][0]["task"]["id"],
+        every=True,
+        set={"title": "Swim"},
+    )
+    assert client.times(3) == ["Swim 07:00-07:30"]
+    client.do("edit", "failed", id=task, every=True, set={"repeat": []})
+
+
+def test_a_task_can_start_to_repeat(client):
+    task = client.add("Gym", fixed=True, time="18:00")
+    client.do("edit", id=task, set={"repeat": [0, 1, 2, 3, 4, 5, 6]})
+    assert client.times() == client.times(3) == ["Gym 18:00-19:00"]
+    client.do("undo")
+    assert client.times(3) == []
+
+
+# By button
+
+
+def test_dragging(client):
+    gym = client.add("Gym", fixed=True, time="13:00")
+    read = client.add("Read")
+    client.do("move", id=gym, to="2026-12-28T15:00")
+    client.do("move", id=read, to="2026-12-28T11:00")
+    assert client.times() == ["Read 11:00-12:10", "Gym 15:00-16:00"]
+    fixed = {b["task"]["title"]: b["task"]["fixed"] for b in client.plan()["days"][0]["blocks"]}
+    assert fixed == {"Gym": True, "Read": False}
+    client.do("move", "failed", id=gym, to="2026-12-28T08:00")
+
+
+def test_the_rest_of_a_half_done_task_can_be_dragged(client):
+    task = client.add("Model", 240)
+    client.rig.now += timedelta(hours=2, minutes=30)
+    client.do("move", id=task, to="2026-12-28T17:00")
+    assert client.times()[0].startswith("Model 09:00")
+    assert client.times()[-1].startswith("Model 17:00")
+
+
+def test_the_pin(client):
+    task = client.add("Read")
+    client.rig.now -= timedelta(hours=1)
+    client.do("pin", id=task)
+    assert client.plan()["days"][0]["blocks"][0]["task"]["fixed"]
+    client.do("pin", "failed", id=task)
+    client.do("unpin", id=task)
+    assert not client.plan()["days"][0]["blocks"][0]["task"]["fixed"]
+    client.do("unpin", "failed", id=task)
+
+
+def test_the_now_card(client):
+    task = client.add("Read", 60)
+    client.add("Gym", 30)
+    client.rig.now += timedelta(minutes=30)
+    now = client.http.get("/api/now").json()
+    assert now["current"]["task"]["title"] == "Read"
+    assert now["current"]["minutes_left"] == 40
+    assert now["next"]["task"]["title"] == "Gym"
+    client.do("more", id=task, minutes=10)
+    assert client.times()[0] == "Read 09:00-10:25"
+    client.do("break")
+    assert client.http.get("/api/now").json()["current"]["task"]["open"]
+    client.rig.now += timedelta(minutes=20)
+    client.do("back")
+    assert client.http.get("/api/now").json()["current"]["task"]["title"] == "Read"
+    client.do("done", id=task)
+    assert client.http.get(f"/api/tasks/{task}").json()["status"] == "done"
+    client.do("done", "failed", id=999)
+
+
+def test_not_done(client):
+    task = client.add("Read", 60)
+    client.rig.now += timedelta(hours=2)
+    client.do("missed", id=task)
+    assert client.times() == ["Read 11:00-12:10"]
+    client.rig.now += timedelta(hours=2)
+    client.do("missed", id=task, minutes_left=20)
+    assert client.times()[-1] == "Read 13:00-13:20"
+
+
+def test_cancelling_every_repeat(client):
+    task = client.add("Gym", fixed=True, time="18:00", repeat=[0, 1, 2, 3, 4, 5, 6])
+    client.do("cancel", id=task)
+    assert client.times() == [] and client.times(1)
+    client.do("cancel", id=task + 1, every=True)
+    assert client.times(1) == []
+
+
+# Trying things out
+
+
+def test_a_preview_saves_nothing(client):
+    client.add("Read", 60)
+    before = Store(client.path).load()
+    form = {"title": "Essay", "minutes": 60, "priority": 3}
+    reply = client.post("preview", {"change": {"action": "add", "tasks": [form]}})
+    assert [b["start"][11:] for b in reply["landed"]] == ["10:25"]  # Read starts now, so it stays
+    assert reply["status"] == "done"
+    assert len(reply["days"][0]["blocks"]) == 2
+    assert Store(client.path).load() == before
+    assert client.times() == ["Read 09:00-10:10"]
+
+
+def test_a_preview_says_what_moves(client):
+    client.add("Read", 60)
+    client.rig.now -= timedelta(hours=2)
+    form = {"title": "Class", "minutes": 60, "fixed": True, "time": "09:00"}
+    reply = client.post("preview", {"change": {"action": "add", "tasks": [form]}})
+    assert [m["title"] for m in reply["moved"]] == ["Read"]
+
+
+def test_a_preview_shows_the_question(client):
+    client.add("Gym", fixed=True, time="13:00")
+    form = {"title": "Meeting", "minutes": 30, "fixed": True, "time": "13:30"}
+    reply = client.post("preview", {"change": {"action": "add", "tasks": [form]}})
+    assert reply["question"]["text"] == "Meeting overlaps Gym."
+    client.post("preview", {"change": {"action": "say", "sentence": "x"}}, 400)
+
+
+# Speech
+
+
+def test_speech(client):
+    reply = client.http.post(
+        "/api/hear", content=b"sound", headers={"content-type": "audio/webm;codecs=opus"}
+    )
+    assert reply.json() == {"text": "Gym at six."}
+    sent = client.sounds[0].read()
+    assert b"whisper-large-v3-turbo" in sent and b"speech.webm" in sent
+    client.heard = httpx.Response(402, json={"error": {"message": "No credits."}})
+    reply = client.http.post("/api/hear", content=b"x", headers={"content-type": "audio/webm"})
+    assert reply.status_code == 502 and "No credits." in reply.json()["error"]
+    reply = client.http.post("/api/hear", content=b"x", headers={"content-type": "text/plain"})
+    assert reply.status_code == 400
+
+
+# Who may ask
+
+
+@pytest.mark.parametrize(
+    "headers, status",
+    [
+        ({}, 200),
+        ({"host": "127.0.0.1:4747"}, 200),
+        ({"host": "pc.tail.ts.net"}, 200),
+        ({"host": "pc.tail.ts.net", "origin": "https://pc.tail.ts.net"}, 200),
+        ({"origin": "http://localhost:4747", "sec-fetch-site": "same-origin"}, 200),
+        ({"host": "evil.test"}, 403),
+        ({"origin": "https://evil.test"}, 403),
+        ({"origin": "http://localhost:3000"}, 403),
+        ({"origin": "null"}, 403),
+        ({"sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors"}, 403),
+    ],
+)
+def test_other_sites_are_turned_away(client, headers, status):
+    assert client.http.get("/api/plan", headers=headers).status_code == status
+
+
+def test_a_plain_form_on_another_site_cannot_post(client):
+    reply = client.http.post(
+        "/api/do", content='{"action":"undo"}', headers={"content-type": "text/plain"}
+    )
+    assert reply.status_code == 400
+
+
+# Alongside the command line
+
+
+def test_the_command_line_and_the_server_share_a_calendar(client):
+    client.add("Read")
+    store = Store(client.path)
+    client.rig.donna.store = store
+    client.rig.say("gym at 1", [{"title": "gym", "duration_minutes": 60, "start_time": "13:00"}])
+    assert client.times() == ["Read 09:00-10:10", "Gym 13:00-14:00"]
+
+
+def test_upkeep_does_not_get_in_the_way_of_a_slow_sentence(client):
+    client.add("Read")
+    store = Store(client.path)
+    state = store.load()
+    client.rig.now += timedelta(hours=3)
+    client.plan()  # marks Read as done and saves that
+    state.tasks[1].title = "Changed"
+    store.save(state, "slow sentence")
+    assert client.plan()["undo"] == "slow sentence"
+
+
+def test_a_change_made_meanwhile_is_not_lost(client, monkeypatch):
+    client.add("Read")
+    real, raced = Store.save, []
+
+    def save(store, state, label=None):
+        if label and not raced:
+            raced.append(1)
+            other = Store(client.path)
+            changed = other.load()
+            changed.tasks[1].title = "Renamed"
+            real(other, changed, "other")
+        real(store, state, label)
+
+    monkeypatch.setattr(Store, "save", save)
+    client.add("Gym", fixed=True, time="13:00")
+    assert client.times() == ["Renamed 09:00-10:10", "Gym 13:00-14:00"]
+
+
+def test_listeners_hear_about_changes(client, monkeypatch):
+    monkeypatch.setattr("donna.server.web.LOOK_EVERY", 0.01)
+
+    async def listen():
+        changes = Changes(client.path)
+        watch = asyncio.create_task(changes.watch())
+        stream = changes.stream()
+        first = await asyncio.wait_for(anext(stream), 2)
+        waiting = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        await asyncio.to_thread(client.add, "Gym")
+        second = await asyncio.wait_for(waiting, 2)
+        watch.cancel()
+        return first, second
+
+    client.add("Read")
+    first, second = asyncio.run(listen())
+    assert first.startswith("event: plan") and first != second
+
+
+# Running in the background
+
+
+def test_installing(monkeypatch, tmp_path, capsys):
+    ran = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(server_main.shutil, "which", lambda _: "/opt/my tools/donna-server")
+
+    def run(words, **_):
+        ran.append(words)
+        out = b'{"Self": {"DNSName": "pc.tail.ts.net."}}'
+        return subprocess.CompletedProcess(words, 0, out)
+
+    monkeypatch.setattr(server_main.subprocess, "run", run)
+    server_main.install(4747)
+    unit = server_main.unit_path().read_text()
+    assert 'ExecStart="/opt/my tools/donna-server"' in unit
+    assert ["systemctl", "--user", "enable", "donna-server.service"] in ran
+    assert "https://pc.tail.ts.net" in capsys.readouterr().out
+    server_main.uninstall()
+    assert not server_main.unit_path().exists()
+
+
+def test_the_clock_is_the_users(client):
+    assert client.plan()["now"] == datetime.isoformat(client.rig.now, timespec="minutes")

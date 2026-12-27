@@ -78,6 +78,14 @@ class Credentials:
     llm_reasoning: str  # how long the model may think first; "default" leaves it alone
     ollama_url: str
     clef_model: str
+    speech_model: str = "openai/whisper-large-v3-turbo"
+
+
+@dataclass
+class Server:
+    port: int
+    hosts: list[str]  # other names it may be reached by
+    site: Path | None  # the web UI's files, once there are any
 
 
 def config_dir() -> Path:
@@ -143,14 +151,36 @@ def load_settings(path: Path | None = None) -> Settings:
     return settings
 
 
-def load_credentials(repo: Path = Path(__file__).parents[2]) -> Credentials:
-    """Read on every run, so an edit to .env takes effect straight away."""
+def _env(repo: Path):
+    """A reader for settings kept in the environment or in .env."""
     # Real environment variables win, then ~/.config/donna/.env, then the .env in the repo.
     sources = [os.environ, dotenv_values(config_dir() / ".env"), dotenv_values(repo / ".env")]
 
     def setting(name: str, default: str) -> str:
         return next((source[name].strip() for source in sources if source.get(name)), default)
 
+    return setting
+
+
+REPO = Path(__file__).parents[2]
+
+
+def load_server(repo: Path = REPO) -> Server:
+    setting = _env(repo)
+    port = setting("DONNA_PORT", "4747")
+    if not port.isdecimal() or not 1024 <= int(port) <= 65535:
+        raise ConfigError(f"DONNA_PORT should be a number from 1024 to 65535, not {port!r}")
+    site = setting("DONNA_SITE", "")
+    return Server(
+        int(port),
+        [name.strip() for name in setting("DONNA_HOSTS", "").split(",") if name.strip()],
+        Path(site).expanduser() if site else None,
+    )
+
+
+def load_credentials(repo: Path = REPO) -> Credentials:
+    """Read on every run, so an edit to .env takes effect straight away."""
+    setting = _env(repo)
     return Credentials(
         llm_key=setting("DONNA_LLM_API_KEY", ""),
         llm_url=setting("DONNA_LLM_BASE_URL", "https://gen.pollinations.ai/v1").rstrip("/"),
@@ -158,4 +188,5 @@ def load_credentials(repo: Path = Path(__file__).parents[2]) -> Credentials:
         llm_reasoning=setting("DONNA_LLM_REASONING", "none").lower(),
         ollama_url=setting("DONNA_OLLAMA_URL", "http://localhost:11434").rstrip("/"),
         clef_model=setting("DONNA_CLEF_MODEL", "clef-flash"),
+        speech_model=setting("DONNA_SPEECH_MODEL", "openai/whisper-large-v3-turbo"),
     )

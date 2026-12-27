@@ -966,7 +966,7 @@ class Calendar:
         if task.series_id:  # a repeat never leaves its day
             task.not_before = day_start(task.wanted.date())
             task.not_after = day_end(task.wanted.date())
-        state.blocks = [b for b in state.blocks if b.task_id != task_id]
+        state.blocks = [b for b in state.blocks if b.task_id != task_id or b.state != "planned"]
 
     def _fixed_ways_out(self, new: Task, others: list[Task], names: str) -> list[Option]:
         """Fixed events never move, so one of them has to stop being fixed, or go."""

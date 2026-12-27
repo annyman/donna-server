@@ -222,6 +222,10 @@ class Store:
         row = self.db.execute("SELECT label FROM history ORDER BY id DESC LIMIT 1").fetchone()
         return row and row["label"]
 
+    def revision(self) -> int:
+        """Goes up with every change by the user, undo included."""
+        return self.db.execute("SELECT version FROM meta").fetchone()[0]
+
     def changes_seen(self) -> int:
         """Goes up with every real change, upkeep included."""
         return self.db.execute("SELECT COALESCE(MAX(id), 0) FROM log").fetchone()[0]

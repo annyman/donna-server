@@ -42,8 +42,8 @@ You need [Ollama](https://ollama.com) 0.35.0 or newer, and a [Pollinations](http
 
 ```
 sudo dnf install uv git
-git clone https://github.com/annyman/donna
-cd donna
+git clone https://github.com/annyman/donna-server
+cd donna-server
 cp .env.example .env        # then put your key in .env
 ollama pull clef-flash
 uv tool install --editable .
@@ -51,6 +51,23 @@ uv tool install --editable .
 
 If your shell can't find `donna`, run `uv tool update-shell` and open a new terminal. Keep the
 folder where it is, because Donna reads `.env` from it.
+
+## The server
+
+`donna-server` runs the same calendar in the background, for the web UI, phone, widgets and
+notifications. The `donna` command works with or without it.
+
+```
+donna-server install      # starts now, and whenever you log in
+donna-server uninstall
+systemctl --user restart donna-server    # after a git pull
+```
+
+It listens at `http://localhost:4747`, on this PC only. To reach it from your own devices, use
+Tailscale Serve, which `install` prints the command for. There is no password: anyone on your tailnet
+can use it, and requests from other websites are refused.
+
+What it can do is in [docs/api.md](docs/api.md).
 
 ## Settings
 

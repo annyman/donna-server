@@ -404,6 +404,7 @@ class Donna:
         self._set_time(task, item, typed_at)
         if item.movable and task.kind == "task" and task.fixed_start:
             task.wanted, task.fixed_start = task.fixed_start, None
+            task.after, task.before = item.after_time, item.before_time
             if item.date:
                 task.not_before, task.not_after = day_start(item.date), day_end(item.date)
         return task
@@ -715,10 +716,12 @@ class Donna:
                 item = self.extractor.changes(sentence, typed_at)
             fraction = item.done_fraction or 0.0
             remaining = item.remaining_minutes or item.extra_minutes
-        outcome = calendar.missed(found.id, fraction, remaining)
+        self._finish_missed(calendar.missed(found.id, fraction, remaining), sentence)
+
+    def _finish_missed(self, outcome: Outcome | None, sentence: str) -> bool:
         verbs = {"done": "Finished", "cancelled": "Dropped", "skipped": "No problem. Skipped"}
         verb = verbs.get(outcome.task.status if outcome else "", "No problem. Back in the plan:")
-        self._finish(verb, outcome, sentence)
+        return self._finish(verb, outcome, sentence)
 
     def _missed_all(self, calendar: Calendar, tasks: list[Task], sentence: str) -> None:
         """One undoable change that covers several tasks."""
