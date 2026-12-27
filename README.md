@@ -1,40 +1,10 @@
-# Donna
+# donna-server
 
-A personal scheduler for the command line. Say what you need to do, and Donna finds the time.
+The part of Donna that does the work. It keeps the calendar, asks the models, and plans the day. It
+has no screen of its own: these show what it sends, and send it what you want.
 
-```
-donna "study physics 2h by friday"
-donna "gym every mon, wed and fri at 6pm for 1h"
-donna "remind me to call mum tomorrow at 11"
-donna "move gym to 7"
-donna "didn't finish physics"
-donna "what's on thursday?"
-donna "show me the week of 4 jan"
-donna "clear everything after 3 tomorrow, except gym"
-donna "undo"
-```
-
-On its own, `donna` shows today.
-
-A task "at 6" is **fixed**: Donna never moves or splits it. Every other task is **pre-emptive**: it
-goes into a pool that Donna moves and splits to fit around the fixed ones. Say "at 6 but movable" to
-get 6 only if it fits. So you can wake
-up, list everything, and get a timetable:
-
-```
-donna "gym 1h after 1pm, drawing 1h, 3d modelling 4h max 1h at a time, mini-project 2h"
-```
-
-When the day doesn't go to plan, say so, and the rest is arranged again from that moment:
-
-```
-donna "having lunch now, 40 min"
-donna "taking a break"              # and later: donna "i'm back"
-donna "i need 30 more minutes for drawing"
-donna "i did nothing since 3"
-donna "i only did drawing"
-donna "i can work till 11 today"
-```
+- [donna-cli](https://github.com/annyman/donna-cli): the `donna` command
+- [donna-web](https://github.com/annyman/donna-web): the web UI, for the PC and phone (only a mockup so far)
 
 ## Install on Fedora
 
@@ -47,19 +17,15 @@ cd donna-server
 cp .env.example .env        # then put your key in .env
 ollama pull clef-flash
 uv tool install --editable .
+donna-server install        # starts now, and whenever you log in
 ```
 
-If your shell can't find `donna`, run `uv tool update-shell` and open a new terminal. Keep the
-folder where it is, because Donna reads `.env` from it.
-
-## The server
-
-`donna-server` runs the same calendar in the background, for the web UI, phone, widgets and
-notifications. The `donna` command works with or without it.
+If your shell can't find `donna-server`, run `uv tool update-shell` and open a new terminal. Keep the
+folder where it is, because Donna reads `.env` from it. Then install
+[donna-cli](https://github.com/annyman/donna-cli#install-on-fedora) to talk to it.
 
 ```
-donna-server install      # starts now, and whenever you log in
-donna-server uninstall
+donna-server uninstall                   # stop running in the background
 systemctl --user restart donna-server    # after a git pull
 ```
 
@@ -89,8 +55,8 @@ Another OpenAI-style provider works too: change the address and model in `.env`.
   and today's date, never your calendar.
 - **Ordinary code** decides when things happen. The rules are in [docs/plan.md](docs/plan.md).
 
-If a model can't be reached, Donna saves the sentence and tries again the next time you run it.
-Viewing, undo and the lines about breaks and lost time keep working. The calendar is one file, `~/.local/share/donna/donna.db`.
+If a model can't be reached, Donna saves the sentence and tries again the next time you use
+`donna`. Viewing, undo and the lines about breaks and lost time keep working. The calendar is one file, `~/.local/share/donna/donna.db`.
 
 Every change is also kept in a `log` table in that file, with its time and your sentence, so that a
 later version can learn from it. It never leaves your PC.
@@ -99,12 +65,8 @@ Reminders appear on the calendar but don't alert you yet.
 
 ## When something looks wrong
 
-Add `--dev` to see what each model was asked and answered, what the scheduler did, and full
-errors. Your key is never shown, but your sentences and calendar entries are.
-
-```
-donna --dev "study physics 2h by friday"
-```
+`donna --dev "..."` shows what each model was asked and answered, and what the scheduler did. The
+server's own errors are in `journalctl --user -u donna-server`.
 
 ## Development
 

@@ -6,16 +6,13 @@ import logging
 from contextlib import nullcontext
 from datetime import date, datetime
 
-from rich.markup import escape
-from rich.text import Text
-
+from ..agenda import without_slot
 from ..app import Donna
 from ..calendar import Change, Outcome, Problem
 from ..config import Settings
 from ..decide import ClefError, TooLong
 from ..extract import CloudError, Unreadable
 from ..model import State, Task
-from ..views import without_slot
 from . import wire
 from .wire import BadRequest
 
@@ -62,30 +59,32 @@ class Collected:
     def __init__(self):
         self.messages = []
         self.days = []
+        self.rounds = None  # how long one is, once there are days to show
         self.no_slot = []
         self.about = []  # ids of the tasks the change was about
         self.understood = None
+        self.others_moved = False
 
-    def print(self, text: str, style: str | None = None) -> None:
-        plain = Text.from_markup(text).plain.strip()
-        if plain:
-            self.messages.append(plain)
+    def say(self, text: str, detail: bool = False) -> None:
+        self.messages.append({"text": text, "detail": detail})
 
     def thinking(self):
         return nullcontext()
 
-    def undo_hint(self) -> None:
-        pass  # clients have their own way to undo
+    def can_undo(self) -> None:
+        self.others_moved = True
 
     def changed(self, ids: list[int]) -> None:
         self.about = ids
 
     def show_day(self, state: State, day: date, now: datetime, settings: Settings) -> None:
         self.days.append(wire.day_view(state, day, now, settings))
+        self.rounds = wire.rounds_view(settings)
 
     def show_days(self, state: State, first: date, count: int, now: datetime, settings: Settings):
         view = wire.plan_view(state, first, count, now, settings)
         self.days += view["days"]
+        self.rounds = view["rounds"]
         self.no_slot = [wire.task_view(state, t) for t in without_slot(state, first, count)]
 
 
@@ -104,13 +103,13 @@ class Actions(Donna):
             return method(body, typed_at) is not False
         except (Problem, Unreadable, TooLong, CloudError, ClefError) as problem:
             log.debug("couldn't %s", name, exc_info=True)
-            self.screen.print(escape(str(problem)))
+            self.screen.say(str(problem))
             return False
 
     # In words
 
     def _do_say(self, body: dict, typed_at: datetime) -> bool:
-        return self.run(_text(body, "sentence"), typed_at, others=False)
+        return self.run(_text(body, "sentence"), typed_at)
 
     def _do_read(self, body: dict, typed_at: datetime) -> bool:
         """Like `say`, but new tasks are only shown, for the user to correct and add."""
@@ -125,7 +124,9 @@ class Actions(Donna):
         item_id, typed_at, sentence = saved[body["id"]]
         ok, still_waiting = self._attempt(sentence, typed_at)
         if not still_waiting:
-            self.store.remove_from_inbox(item_id)
+            for other, at, text in saved.values():  # the same thing twice in a day is one request
+                if (at.date(), text.casefold()) == (typed_at.date(), sentence.casefold()):
+                    self.store.remove_from_inbox(other)
         return ok
 
     def _do_forget(self, body: dict, typed_at: datetime) -> None:
@@ -258,7 +259,7 @@ class Actions(Donna):
         if not task.series_id:
             raise Problem(f"{task.title} doesn't repeat.")
         outcome = calendar.cancel_series(task.series_id)
-        self.screen.print(f"Stopped every {escape(task.title)} from now on.")
+        self.screen.say(f"Stopped every {task.title} from now on.")
         return self._finish("", outcome, f"Stop every {task.title}")
 
     def _do_done(self, body: dict, typed_at: datetime) -> bool:
@@ -279,12 +280,12 @@ class Actions(Donna):
         title = str(body.get("title") or "Break")[:60]
         outcome = self._calendar().pause(title, minutes)
         outcome.task = None
-        self.screen.print(f"{escape(title)} started. The rest moves back.")
+        self.screen.say(f"{title} started. The rest moves back.")
         return self._finish("", outcome, title)
 
     def _do_back(self, body: dict, typed_at: datetime) -> bool:
         outcome = self._calendar().back()
-        self.screen.print("Welcome back. The rest starts from now.")
+        self.screen.say("Welcome back. The rest starts from now.")
         return self._finish("", outcome, "Back from a break")
 
     def _do_undo(self, body: dict, typed_at: datetime) -> None:

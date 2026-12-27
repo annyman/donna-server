@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
 
+from ..agenda import day_blocks, without_slot
 from ..config import Settings
 from ..decide import Guess, Traits
 from ..extract import MAX_DURATION, Item
 from ..model import HIGH, LOW, MEDIUM, Block, State, Task, minutes_between
-from ..views import day_rows, without_slot
 
 # When a task happens. Editing anything else leaves its times alone.
 TIMING = ("fixed", "date", "time", "after", "before")
@@ -223,7 +223,6 @@ def block_view(state: State, block: Block, now: datetime) -> dict:
 
 def day_view(state: State, day: date, now: datetime, settings: Settings) -> dict:
     """One day in order. Free time is left for the client to see from the gaps."""
-    rows = day_rows(state, day, now, settings)
     opens = datetime.combine(day, time())
     reminders = [
         task_view(state, task)
@@ -235,7 +234,7 @@ def day_view(state: State, day: date, now: datetime, settings: Settings) -> dict
     return {
         "date": day.isoformat(),
         "hours": [[moment(start), moment(end)] for start, end in settings.windows(day)],
-        "blocks": [block_view(state, row.block, now) for row in rows if row.block],
+        "blocks": [block_view(state, block, now) for block in day_blocks(state, day)],
         "reminders": sorted(reminders, key=lambda r: r["time"]),
     }
 
@@ -263,10 +262,14 @@ def now_view(state: State, now: datetime) -> dict:
     return view
 
 
+def rounds_view(settings: Settings) -> dict:
+    return {"work": settings.round_minutes, "rest": settings.rest_minutes}
+
+
 def plan_view(state: State, first: date, count: int, now: datetime, settings: Settings) -> dict:
     return {
         **now_view(state, now),
         "days": [day_view(state, first + timedelta(days=n), now, settings) for n in range(count)],
         "no_slot": [task_view(state, task) for task in without_slot(state, first, count)],
-        "rounds": {"work": settings.round_minutes, "rest": settings.rest_minutes},
+        "rounds": rounds_view(settings),
     }

@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 
 MAX_BODY = 1_000_000
 MAX_SOUND = 25_000_000
-LOOK_EVERY = 1  # seconds between looks for changes, which the command line can also make
+LOOK_EVERY = 1  # seconds between looks for changes, which another process could also make
 UPKEEP_EVERY = 30
 KEEP_ALIVE = 15
 
@@ -148,6 +148,9 @@ def create_app(desk: Desk, hosts: set[str] = frozenset(), site: Path | None = No
     async def now(request: Request) -> Response:
         return JSONResponse(await run_in_threadpool(desk.current))
 
+    async def tasks(request: Request) -> Response:
+        return JSONResponse(await run_in_threadpool(desk.tasks))
+
     async def task(request: Request) -> Response:
         found = await run_in_threadpool(desk.task, request.path_params["id"])
         return JSONResponse(found or {"error": "no such task"}, 200 if found else 404)
@@ -201,11 +204,13 @@ def create_app(desk: Desk, hosts: set[str] = frozenset(), site: Path | None = No
     routes = [
         Route("/api/plan", plan),
         Route("/api/now", now),
+        Route("/api/tasks", tasks),
         Route("/api/tasks/{id:int}", task),
         Route("/api/events", events),
         Route("/api/do", post(desk.do), methods=["POST"]),
         Route("/api/preview", post(desk.preview), methods=["POST"]),
         Route("/api/answer", post(desk.answer), methods=["POST"]),
+        Route("/api/stop", post(desk.stop), methods=["POST"]),
         Route("/api/hear", hear, methods=["POST"]),
     ]
     if site and site.is_dir():

@@ -1,5 +1,6 @@
 """Whole sentences through the app, with stand-ins for the two models' HTTP replies."""
 
+import contextlib
 import io
 import json
 import re
@@ -8,14 +9,13 @@ from datetime import time, timedelta
 import httpx
 import pytest
 from conftest import MONDAY, FakeAsker
-from rich.console import Console
 
+from donna.agenda import day_blocks, day_name
 from donna.app import Donna
 from donna.config import Credentials, Settings
 from donna.decide import Clef
 from donna.extract import Extractor, Item, heed_bounds, heed_movable, parse_duration
 from donna.store import Store
-from donna.views import Screen
 
 CREDENTIALS = Credentials(
     "key", "https://cloud.test/v1", "small", "none", "http://ollama.test", "clef"
@@ -23,6 +23,41 @@ CREDENTIALS = Credentials(
 
 # From a real failure: a request of 1587 characters came to 755 tokens.
 CHARS_PER_TOKEN = 2.1
+
+
+class TextScreen:
+    """The least a client could show, for reading in tests."""
+
+    def __init__(self, output):
+        self.output = output
+
+    def say(self, text, detail=False):
+        print("  " * detail + text, file=self.output)
+
+    def thinking(self):
+        return contextlib.nullcontext()
+
+    def can_undo(self):
+        print('  To take this back: donna "undo"', file=self.output)
+
+    def changed(self, ids):
+        pass
+
+    def show_day(self, state, day, now, settings):
+        print(f"\n{day_name(day, now.date())}", file=self.output)
+        for task in state.tasks.values():
+            if task.kind == "reminder" and task.fixed_start.date() == day:
+                print(f"  Reminder: {task.title}", file=self.output)
+        for block in day_blocks(state, day):
+            task = state.tasks[block.task_id]
+            parts = [b for b in state.blocks_of(task.id) if b.state != "missed"]
+            part = f" (part {parts.index(block) + 1} of {len(parts)})" if len(parts) > 1 else ""
+            times = f"{block.start:%-I:%M %p} - {block.end:%-I:%M %p}"
+            print(f"  {times}  {task.title}{part}", file=self.output)
+
+    def show_days(self, state, first, count, now, settings):
+        for n in range(count):
+            self.show_day(state, first + timedelta(days=n), now, settings)
 
 
 class Rig:
@@ -42,7 +77,7 @@ class Rig:
             Settings(),
             Clef(CREDENTIALS, httpx.Client(transport=httpx.MockTransport(self._ollama))),
             Extractor(CREDENTIALS, httpx.Client(transport=httpx.MockTransport(self._cloud))),
-            Screen(Console(file=self.output, width=120, highlight=False)),
+            TextScreen(self.output),
             self.asker,
             clock=lambda: self.now,
         )
@@ -181,7 +216,7 @@ def test_routines_show_in_weeks_beyond_those_planned_and_are_not_saved(rig):
     rig.say("gym on mondays", [gym])
     before = rig.store.load()
     out = rig.say("the week of 1 march", intent="view", view="other")
-    assert "1 │ 6:00 PM - 7:00 PM" in out
+    assert "6:00 PM - 7:00 PM" in out
     assert rig.store.load() == before
 
 
@@ -288,28 +323,6 @@ def test_a_clash_answered_with_nothing_changes_nothing(rig):
 # When a model is out of reach
 
 
-def test_offline_sentences_are_saved_and_done_later(rig):
-    rig.cloud_status = None
-    out = rig.say("read tomorrow", [{**READ, "date": "2026-12-29"}])
-    assert "saved your sentence" in out
-    assert not rig.ok
-
-    rig.cloud_status = 200
-    rig.now += timedelta(days=0, hours=5)
-    out = rig.say("today")
-    assert "Added Read: Tomorrow" in out
-    assert rig.store.inbox() == []
-    prompt = rig.cloud_requests[-1]["messages"][0]["content"]
-    assert "Now: Monday 2026-12-28 09:00" in prompt  # read as of when it was typed
-
-
-def test_saved_sentences_wait_until_things_work(rig):
-    rig.cloud_status = None
-    rig.say("read", [READ])
-    assert "1 saved sentence still waiting" in rig.say("today")
-    assert len(rig.store.inbox()) == 1
-
-
 @pytest.mark.parametrize(
     "status, words",
     [(401, "refused your key"), (402, "can't pay for the model small"), (500, "500")],
@@ -332,12 +345,12 @@ def test_typing_a_saved_sentence_again_adds_it_once(rig):
     assert rig.store.inbox() == []
 
 
-def test_two_copies_already_saved_are_added_once(rig):
-    rig.store.add_to_inbox("read", rig.now)
-    rig.store.add_to_inbox("read", rig.now)
-    rig.items = [READ]
-    rig.say("today")
-    assert len(rig.store.load().tasks) == 1
+def test_offline_sentences_are_saved(rig):
+    rig.cloud_status = None
+    out = rig.say("read tomorrow", [READ])
+    assert "saved your sentence" in out
+    assert not rig.ok
+    assert len(rig.store.inbox()) == 1
 
 
 def test_a_bad_answer_is_retried_then_reported(rig):
@@ -522,7 +535,7 @@ def test_a_dump_of_tasks_is_one_change_with_one_timetable(rig):
     out = rig.say("model, gym and draw", POOL)
     assert out.count("Added ") == 3
     assert out.count("Today, Mon 28 Dec\n") == 1
-    assert "6 x 20 min" in out
+    assert "1:00 PM - 3:25 PM" in out  # 6 rounds of 20 minutes, and their breaks
     rig.say("undo")
     assert [t.title for t in rig.store.load().tasks.values()] == ["College"]
 

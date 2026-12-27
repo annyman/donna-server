@@ -170,10 +170,7 @@ class Extractor:
                     {"role": "assistant", "content": reply},
                     {"role": "user", "content": f"That can't be used: {error}. Send it again."},
                 ]
-        raise Unreadable(
-            f"I couldn't use the cloud model's answer: {problem}."
-            " Try other wording, or add --dev to see the whole answer."
-        )
+        raise Unreadable(f"I couldn't use the cloud model's answer: {problem}. Try other wording.")
 
     def _complete(self, messages: list[dict]) -> str:
         if not self.credentials.llm_key:

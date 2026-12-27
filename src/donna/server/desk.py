@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import secrets
@@ -30,6 +31,7 @@ KEEP_QUESTIONS = timedelta(minutes=30)
 MAX_QUESTIONS = 200
 TRIES = 4
 MAX_DAYS = 42
+LATELY = timedelta(days=1)
 
 
 class Remembering:
@@ -63,6 +65,52 @@ class Scratch:
         self.state = copy.deepcopy(state)
 
 
+class Stopped(Exception):
+    """The user gave up on a change before it was saved."""
+
+
+class Stoppable(Store):
+    """A store that writes nothing more once the user has given up."""
+
+    def __init__(self, path, change: Pending):
+        super().__init__(path)
+        self.change = change
+
+    @contextlib.contextmanager
+    def _unless_stopped(self, saves: bool = True):
+        with self.change.lock:
+            if self.change.stopped:
+                raise Stopped
+            yield
+            self.change.saved = self.change.saved or saves
+
+    def save(self, state: State, label: str | None = None) -> None:
+        with self._unless_stopped(saves=bool(label)):  # upkeep isn't the user's change
+            super().save(state, label)
+
+    def undo(self) -> str | None:
+        with self._unless_stopped():
+            return super().undo()
+
+    def add_to_inbox(self, sentence: str, typed_at: datetime) -> None:
+        with self._unless_stopped():
+            super().add_to_inbox(sentence, typed_at)
+
+
+class Steps(logging.Handler):
+    """Collects what Donna logs while working on one request."""
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.thread = threading.get_ident()
+        self.lines = []
+        self.setFormatter(logging.Formatter("%(asctime)s %(name)s: %(message)s", "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.thread == self.thread:
+            self.lines.append(self.format(record))
+
+
 class Pending:
     """A change that is being worked out, possibly over several requests."""
 
@@ -72,6 +120,8 @@ class Pending:
         self.answers: list[tuple[str, object]] = []
         self.question: NeedAnswer | None = None
         self.known: dict = {}
+        self.lock = threading.Lock()
+        self.stopped = self.saved = False
 
 
 class Desk:
@@ -91,6 +141,7 @@ class Desk:
         self.ollama = ollama or httpx.Client(timeout=120, trust_env=False)
         self.cloud = cloud or httpx.Client(timeout=httpx.Timeout(60, connect=5))
         self.pending: dict[str, Pending] = {}
+        self.named: dict[str, Pending] = {}  # by the name the client gave, latest last
         self.lock = threading.Lock()
 
     @property
@@ -129,9 +180,55 @@ class Desk:
         change.answers.append((change.question.question, value))
         return self._work_out(change)
 
+    def stop(self, body: dict) -> dict:
+        """Give up on a change that is being worked out, unless it has been saved already."""
+        name = body.get("request") if isinstance(body, dict) else None
+        if not isinstance(name, str):
+            raise BadRequest("send an object with the request to stop")
+        with self.lock:
+            # It may not have started yet, as each request has its own thread.
+            change = self.named.setdefault(name, Pending({}, self.now))
+        with change.lock:
+            change.stopped = not change.saved
+            return {"stopped": change.stopped}
+
+    def _start(self, change: Pending) -> None:
+        """Remember the change by the name the client gave it, so that it can be stopped."""
+        name = change.body.get("request")
+        if not isinstance(name, str):
+            return
+        with self.lock:
+            earlier = self.named.pop(name, None)
+            if earlier is not None and earlier is not change:
+                change.stopped = earlier.stopped
+            self.named[name] = change
+            while len(self.named) > MAX_QUESTIONS:
+                del self.named[next(iter(self.named))]
+
     def _work_out(self, change: Pending) -> dict:
+        self._start(change)
+        if change.body.get("dev") is not True:
+            return self._try(change)
+        steps, logger = Steps(), logging.getLogger("donna")
+        logger.addHandler(steps)
+        try:
+            return {**self._try(change), "log": steps.lines}
+        finally:
+            logger.removeHandler(steps)
+
+    def _try(self, change: Pending) -> dict:
+        try:
+            return self._attempt(change)
+        except BadRequest:
+            raise
+        except Exception as error:
+            log.exception("couldn't %s", change.body.get("action"))
+            message = f"Something went wrong in Donna: {error!r}"
+            return self._reply("failed", Collected(), [message])
+
+    def _attempt(self, change: Pending) -> dict:
         for _ in range(TRIES):
-            store = Store(self.path)
+            store = Stoppable(self.path, change)
             before = store.revision()
             screen, asker = Collected(), Answers(change.answers)
             try:
@@ -145,6 +242,8 @@ class Desk:
             except ConflictError:
                 log.debug("the calendar changed meanwhile, so trying again")
                 continue
+            except Stopped:
+                return self._reply("failed", Collected(), ["Stopped. Nothing was changed."])
             except ConfigError as error:
                 return self._reply("failed", screen, [str(error)])
             finally:
@@ -174,14 +273,18 @@ class Desk:
             ]
             self.pending = {p.id: p for p in [*fresh, change]}
 
-    @staticmethod
-    def _reply(status: str, screen: Collected, said=(), change: Pending | None = None) -> dict:
+    def _reply(
+        self, status: str, screen: Collected, said=(), change: Pending | None = None
+    ) -> dict:
         reply = {
             "status": status,  # done | question | failed
             "changed": False,
-            "messages": [*said, *screen.messages],
+            "now": wire.moment(self.now),
+            "messages": [*_lines(said), *screen.messages],
+            "others_moved": screen.others_moved,
             "tasks": screen.about,
             "days": screen.days,
+            "rounds": screen.rounds,
             "no_slot": screen.no_slot,
             "understood": screen.understood,
             "question": None,
@@ -262,11 +365,44 @@ class Desk:
         return {
             **wire.plan_view(view, first, count, now, settings.on(view)),
             "status": "question" if question else "done" if ok else "failed",
-            "messages": [*asker.said, *screen.messages],
+            "messages": [*_lines(asker.said), *screen.messages],
             "question": question,
             "tasks": screen.about,
             "landed": landed,
             "moved": _moved(before, after, screen.about),
+        }
+
+    def tasks(self) -> dict:
+        """Every task that is still to be done or was on lately, soonest first."""
+        now = self.now
+        self.plan()  # brings the calendar up to date
+        store = Store(self.path)
+        try:
+            state = store.load()
+        finally:
+            store.db.close()
+        since = now - LATELY
+        found = []
+        for task in state.tasks.values():
+            blocks = state.blocks_of(task.id)
+            open_still = task.status in ("active", "waiting", "parked")
+            lately = task.status in ("done", "skipped") and any(b.end > since for b in blocks)
+            if task.kind == "break" or not (open_still or lately):
+                continue
+            times = [
+                {"start": wire.moment(b.start), "end": wire.moment(b.end), "state": b.state}
+                for b in blocks
+            ]
+            if task.kind == "reminder":
+                start = task.fixed_start
+            else:
+                start = min((b.start for b in blocks if b.end > now), default=None)
+                start = start or max((b.start for b in blocks), default=None)
+            view = {**wire.task_view(state, task), "start": wire.moment(start), "times": times}
+            found.append((start is None, start or now, task.id, view))
+        return {
+            "now": wire.moment(now),
+            "tasks": [f[-1] for f in sorted(found, key=lambda f: f[:3])],
         }
 
     def task(self, task_id: int) -> dict | None:
@@ -313,6 +449,10 @@ SOUNDS = {
     "audio/m4a": "m4a",
     "audio/x-m4a": "m4a",
 }
+
+
+def _lines(texts) -> list[dict]:
+    return [{"text": text, "detail": False} for text in texts]
 
 
 def _moved(before: State, after: State, about: list[int]) -> list[dict]:

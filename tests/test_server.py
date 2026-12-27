@@ -213,8 +213,8 @@ def test_a_sentence(client):
     client.rig.items = [{"title": "read", "duration_minutes": 60}]
     reply = client.do("say", sentence="read for an hour")
     assert reply["changed"]
-    assert any(m.startswith("Added Read: Today") for m in reply["messages"])
-    assert not any("[" in m or 'donna "undo"' in m for m in reply["messages"])
+    assert any(m["text"].startswith("Added Read: Today") for m in reply["messages"])
+    assert not any("[" in m["text"] or "undo" in m["text"] for m in reply["messages"])
     assert reply["days"][0]["blocks"][0]["task"]["title"] == "Read"
     assert client.plan()["undo"] == "read for an hour"
 
@@ -263,10 +263,93 @@ def test_a_sentence_waits_for_the_models(client):
     client.do("waiting", "failed", id=waiting["id"])
     assert client.plan()["waiting"]
     client.rig.clef = {"intent": "add"}
-    client.rig.items = [{"title": "read", "duration_minutes": 60}]
+    client.rig.now += timedelta(hours=5)
+    client.rig.items = [{"title": "read", "duration_minutes": 60, "date": "2026-12-29"}]
     client.do("waiting", id=waiting["id"])
     assert not client.plan()["waiting"]
+    assert client.times(1) == ["Read 09:00-10:10"]
+
+
+def test_a_sentence_saved_twice_is_added_once(client):
+    client.rig.items = [{"title": "read", "duration_minutes": 60}]
+    store = Store(client.path)
+    store.add_to_inbox("read", client.rig.now)
+    store.add_to_inbox("Read", client.rig.now)
+    client.do("waiting", id=client.plan()["waiting"][0]["id"])
+    assert not client.plan()["waiting"]
     assert client.times() == ["Read 09:00-10:10"]
+
+
+# Stopping, and what went on inside
+
+
+def test_a_change_can_be_stopped_before_it_is_saved(client, monkeypatch):
+    understand = client.desk._actions
+
+    def slow(*args):
+        assert client.post("stop", {"request": "a"}) == {"stopped": True}
+        return understand(*args)
+
+    monkeypatch.setattr(client.desk, "_actions", slow)
+    reply = client.do("add", "failed", tasks=[{"title": "Read", "minutes": 60}], request="a")
+    assert reply["messages"] == [{"text": "Stopped. Nothing was changed.", "detail": False}]
+    monkeypatch.undo()
+    assert client.times() == []
+
+
+def test_stopping_can_come_first_or_too_late(client):
+    form = {"title": "Read", "minutes": 60}
+    assert client.post("stop", {"request": "a"})["stopped"]
+    client.do("add", "failed", tasks=[form], request="a")
+    client.do("add", tasks=[form], request="b")
+    assert not client.post("stop", {"request": "b"})["stopped"]
+    assert client.times() == ["Read 09:00-10:10"]
+    client.do("undo", request="c")
+    assert not client.post("stop", {"request": "c"})["stopped"]
+
+
+def test_a_stopped_sentence_is_not_saved_for_later(client):
+    client.rig.clef = None
+    client.post("stop", {"request": "a"})
+    client.do("say", "failed", sentence="read for an hour", request="a")
+    assert not client.plan()["waiting"]
+
+
+def test_the_steps_are_sent_when_asked_for(client):
+    client.rig.items = [{"title": "read", "duration_minutes": 60}]
+    server_main.logging.getLogger("donna").setLevel("DEBUG")
+    log = "\n".join(client.do("say", sentence="read for an hour", dev=True)["log"])
+    assert "intent add" in log
+    assert "Bearer" not in log
+    assert "log" not in client.do("say", sentence="today")
+
+
+def test_a_bug_is_reported_as_a_failure(client, monkeypatch):
+    monkeypatch.setattr(client.desk, "_actions", lambda *_: 1 / 0)
+    (message,) = client.do("say", "failed", sentence="today")["messages"]
+    assert "ZeroDivisionError" in message["text"]
+
+
+def test_the_reply_says_when_other_tasks_moved(client):
+    assert not client.do("add", tasks=[{"title": "Read", "minutes": 60}])["others_moved"]
+    gym = {"title": "Gym", "minutes": 60, "fixed": True, "time": "09:00"}
+    assert client.do("add", tasks=[gym])["others_moved"]
+
+
+def test_listing_every_task(client):
+    client.add("Dentist", 30, fixed=True, date="2027-03-01", time="10:00")
+    client.add("Read")
+    client.add("Old")
+    client.do("cancel", id=client.add("Gone"))
+    client.do("add", tasks=[{"title": "Call mum", "kind": "reminder", "time": "17:00"}])
+    client.rig.now += timedelta(hours=1, minutes=30)
+    found = client.http.get("/api/tasks").json()["tasks"]
+    assert [t["title"] for t in found] == ["Read", "Old", "Call mum", "Dentist"]
+    assert found[0]["status"] == "done"
+    assert found[3]["start"] == "2027-03-01T10:00"
+    client.rig.now += timedelta(days=2)
+    found = client.http.get("/api/tasks").json()["tasks"]
+    assert "Read" not in [t["title"] for t in found]
 
 
 # Editing
@@ -301,7 +384,7 @@ def test_a_task_with_its_time_in_the_past_can_still_be_renamed(client):
     client.do("edit", id=task, set={"title": "Study"})
     assert client.times() == ["Study 09:00-10:10"]
     reply = client.do("edit", "failed", id=task, set={"time": "15:00"})
-    assert "already started" in reply["messages"][0]
+    assert "already started" in reply["messages"][0]["text"]
     client.do("edit", id=task, set={"minutes": 90})
     assert client.times() == ["Study 09:00-10:50"]
 

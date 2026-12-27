@@ -97,6 +97,8 @@ def main() -> None:
         print(HELP)
         sys.exit(0 if words in (["--help"], ["-h"]) else 2)
     logging.basicConfig(level=logging.WARNING, format="%(name)s: %(message)s")
+    logging.getLogger("donna").setLevel(logging.DEBUG)  # for clients that ask to see the steps
+    logging.getLogger().handlers[0].setLevel(logging.WARNING)
     hosts = set(server.hosts)
     if name := tailnet_name():
         hosts.add(name)
