@@ -15,6 +15,7 @@ from donna.config import Credentials, Settings
 from donna.decide import Clef
 from donna.extract import Extractor, Item, heed_bounds, heed_movable, parse_duration
 from donna.store import Store
+from donna.views import Screen
 
 CREDENTIALS = Credentials(
     "key", "https://cloud.test/v1", "small", "none", "http://ollama.test", "clef"
@@ -41,7 +42,7 @@ class Rig:
             Settings(),
             Clef(CREDENTIALS, httpx.Client(transport=httpx.MockTransport(self._ollama))),
             Extractor(CREDENTIALS, httpx.Client(transport=httpx.MockTransport(self._cloud))),
-            Console(file=self.output, width=120, highlight=False),
+            Screen(Console(file=self.output, width=120, highlight=False)),
             self.asker,
             clock=lambda: self.now,
         )

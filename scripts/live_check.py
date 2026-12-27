@@ -21,6 +21,7 @@ from donna.config import Settings, load_credentials
 from donna.decide import Clef
 from donna.extract import Extractor
 from donna.store import Store
+from donna.views import Screen
 
 SATURDAY = datetime(2026, 12, 26, 20, 15)
 MONDAY = datetime(2026, 12, 28, 20, 0)
@@ -98,7 +99,7 @@ def main(clef: Clef, extractor: Extractor) -> int:
         Settings(),
         clef,
         extractor,
-        console,
+        Screen(console),
         Unanswered(console),
         clock=lambda: now,
     )

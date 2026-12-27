@@ -148,6 +148,31 @@ def show_day(console: Console, state: State, day: date, now: datetime, settings:
     )
 
 
+class Screen:
+    """Where Donna's answers go: here, the terminal. The server has one that collects them."""
+
+    def __init__(self, console: Console):
+        self.console = console
+
+    def print(self, text: str, style: str | None = None) -> None:
+        self.console.print(text, style=style)
+
+    def thinking(self):
+        return self.console.status("Thinking...")
+
+    def undo_hint(self) -> None:
+        self.print('  To take this back: donna "undo"', style="dim")
+
+    def changed(self, ids: list[int]) -> None:
+        """The tasks a change was about."""
+
+    def show_day(self, state: State, day: date, now: datetime, settings: Settings) -> None:
+        show_day(self.console, state, day, now, settings)
+
+    def show_days(self, state: State, first: date, count: int, now: datetime, settings: Settings):
+        show_days(self.console, state, first, count, now, settings)
+
+
 def _numbers(rows: list[Row]) -> dict[int, int]:
     ids = dict.fromkeys(row.task.id for row in rows if row.task)
     return {task_id: number for number, task_id in enumerate(ids, 1)}
@@ -198,16 +223,20 @@ def _show_table(console: Console, rows: list[Row], settings: Settings) -> None:
     console.print(table)
 
 
-def show_days(console, state: State, first: date, count: int, now: datetime, settings: Settings):
-    for offset in range(count):
-        show_day(console, state, first + timedelta(days=offset), now, settings)
-    parked = [
+def without_slot(state: State, first: date, count: int) -> list[Task]:
+    """Tasks that found no room, leaving out repeats on other days."""
+    return [
         t
         for t in state.tasks.values()
         if t.status in ("parked", "waiting")
         and (not t.occurrence or first <= t.occurrence < first + timedelta(days=count))
     ]
-    if parked:
+
+
+def show_days(console, state: State, first: date, count: int, now: datetime, settings: Settings):
+    for offset in range(count):
+        show_day(console, state, first + timedelta(days=offset), now, settings)
+    if parked := without_slot(state, first, count):
         console.print("\n[bold]No slot yet[/bold]")
         for task in parked:
             day = f" on {task.occurrence:%a %-d %b}" if task.occurrence else ""
@@ -223,38 +252,38 @@ def _when(blocks, today: date) -> str:
     )
 
 
-def show_moves(console: Console, moved: list[Moved], now: datetime) -> None:
+def show_moves(screen, moved: list[Moved], now: datetime) -> None:
     for move in moved:
         after = move.after
         title = escape(move.task.title)
         if move.task.status in ("cancelled", "skipped"):
-            console.print(f"  {title} is off the calendar.")
+            screen.print(f"  {title} is off the calendar.")
         elif not after:
-            console.print(f"  {title} has no slot now.")
+            screen.print(f"  {title} has no slot now.")
         else:
-            console.print(f"  Moved {title} to {_when(after, now.date())}.")
+            screen.print(f"  Moved {title} to {_when(after, now.date())}.")
 
 
-def show_change(console: Console, verb: str, outcome: Outcome, now: datetime) -> None:
+def show_change(screen, verb: str, outcome: Outcome, now: datetime) -> None:
     task = outcome.task
     if task:
         title = f"[bold]{escape(task.title)}[/bold]"
         blocks = outcome.state.blocks_of(task.id, "planned")
         if task.kind == "reminder" and task.status == "active":
             due = task.fixed_start
-            console.print(f"{verb} {title}: {day_name(due.date(), now.date())}, {due:%-I:%M %p}.")
+            screen.print(f"{verb} {title}: {day_name(due.date(), now.date())}, {due:%-I:%M %p}.")
         elif task.status == "active":
-            console.print(f"{verb} {title}: {_when(blocks, now.date())}.")
+            screen.print(f"{verb} {title}: {_when(blocks, now.date())}.")
         elif task.status in ("parked", "waiting"):
-            console.print(f"{verb} {title}, without a slot for now.")
+            screen.print(f"{verb} {title}, without a slot for now.")
         else:
-            console.print(f"{verb} {title}.")
+            screen.print(f"{verb} {title}.")
         if task.status == "active" and task.kind == "task":
             facts = [f"Priority: {_level(task, 'priority')}", f"Load: {_level(task, 'demand')}"]
             if task.fixed_start:
                 facts.append("Fixed")
             else:
                 facts.append("Pre-emptive" if task.splittable else "Can move, but not split")
-            console.print("  " + "   ".join(facts))
+            screen.print("  " + "   ".join(facts))
     for note in outcome.notes:
-        console.print(f"  {escape(note)}")
+        screen.print(f"  {escape(note)}")

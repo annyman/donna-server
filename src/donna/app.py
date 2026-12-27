@@ -9,7 +9,6 @@ from datetime import date, datetime, time, timedelta
 from difflib import SequenceMatcher
 from textwrap import shorten
 
-from rich.console import Console
 from rich.markup import escape
 
 from .asides import (
@@ -43,7 +42,7 @@ from .extract import CloudError, Extractor, Item, Unreadable, parse_duration
 from .model import Series, State, Task, day_end, day_start
 from .store import Store
 from .sweep import Sweep, read_sweep, span_of
-from .views import day_name, show_change, show_day, show_days, show_moves
+from .views import Screen, day_name, show_change, show_moves
 from .when import names_today, read_days
 
 log = logging.getLogger(__name__)
@@ -72,7 +71,7 @@ class Donna:
         settings: Settings,
         clef: Clef,
         extractor: Extractor,
-        console: Console,
+        screen: Screen,
         asker,
         clock=datetime.now,
     ):
@@ -80,7 +79,7 @@ class Donna:
         self.settings = settings
         self.clef = clef
         self.extractor = extractor
-        self.console = console
+        self.screen = screen
         self.asker = asker
         self.clock = clock
 
@@ -88,14 +87,15 @@ class Donna:
     def now(self) -> datetime:
         return self.clock().replace(second=0, microsecond=0)
 
-    def run(self, sentence: str) -> bool:
+    def run(self, sentence: str, typed_at: datetime | None = None, others: bool = True) -> bool:
         """Handle one sentence, then any that were waiting. False if it couldn't be done."""
+        typed_at = typed_at or self.now
         waiting = [item for item in self.store.inbox() if not self._is_repeat(item, sentence)]
-        ok, saved = self._attempt(sentence, self.now)
+        ok, saved = self._attempt(sentence, typed_at)
         if saved:
-            self.store.add_to_inbox(sentence, self.now)
-            self.console.print("I saved your sentence and will come back to it once that works.")
-        elif waiting:
+            self.store.add_to_inbox(sentence, typed_at)
+            self.screen.print("I saved your sentence and will come back to it once that works.")
+        elif waiting and others:
             self._work_through(waiting)
         return ok
 
@@ -113,11 +113,11 @@ class Donna:
             self._handle(sentence, typed_at)
         except (Problem, Unreadable, TooLong) as problem:
             log.debug("gave up on %r", sentence, exc_info=True)
-            self.console.print(escape(str(problem)))
+            self.screen.print(escape(str(problem)))
             return False, False
         except (CloudError, ClefError) as problem:
             log.debug("stopped on %r", sentence, exc_info=True)
-            self.console.print(escape(str(problem)))
+            self.screen.print(escape(str(problem)))
             return False, not sentence.rstrip().endswith("?")
         return True, False
 
@@ -130,17 +130,17 @@ class Donna:
         waiting = [item for item in waiting if item[0] in latest.values()]
 
         for position, (item_id, typed_at, sentence) in enumerate(waiting):
-            self.console.print(
+            self.screen.print(
                 f"\nSaved {typed_at:%a %-I:%M %p}: [italic]{escape(sentence)}[/italic]"
             )
             ok, still_waiting = self._attempt(sentence, typed_at)
             if still_waiting:
                 left = len(waiting) - position
-                self.console.print(f"{left} saved sentence{'s' * (left > 1)} still waiting.")
+                self.screen.print(f"{left} saved sentence{'s' * (left > 1)} still waiting.")
                 return
             self.store.remove_from_inbox(item_id)
             if not ok:
-                self.console.print("I won't try that one again, so type it afresh if you need it.")
+                self.screen.print("I won't try that one again, so type it afresh if you need it.")
 
     # Understanding
 
@@ -166,7 +166,7 @@ class Donna:
 
         if intent in (PAUSE, BACK, LOST, HOURS):
             if not sure:
-                self.console.print(f"I took that as: {intent}?", style="dim")
+                self.screen.print(f"I took that as: {intent}?", style="dim")
             self._aside(self._complete_aside(intent, sentence), sentence)
             return
         if intent == "view":
@@ -176,7 +176,7 @@ class Donna:
             self._undo()
             return
         if not sure:
-            self.console.print(f"I took that as: {intent}?", style="dim")
+            self.screen.print(f"I took that as: {intent}?", style="dim")
         if intent == "add":
             self._add(sentence, typed_at)
         elif intent == "missed":
@@ -188,7 +188,7 @@ class Donna:
             )
 
     def _thinking(self):
-        return self.console.status("Thinking...")
+        return self.screen.thinking()
 
     def _is_sure(self, guess: Guess) -> bool:
         return guess.confidence >= self.settings.confidence
@@ -203,9 +203,9 @@ class Donna:
         moved = [m for m in moves_between(before, state) if any(b.end > self.now for b in m.before)]
         # Blocks that simply finished aren't moves.
         moved = [m for m in moved if m.changed_day]
-        show_moves(self.console, moved, self.now)
+        show_moves(self.screen, moved, self.now)
         for note in notes:
-            self.console.print(f"  {escape(note)}")
+            self.screen.print(f"  {escape(note)}")
         return state
 
     def _calendar(self) -> Calendar:
@@ -213,11 +213,11 @@ class Donna:
 
     def _finish(self, verb: str, outcome: Outcome | None, sentence: str) -> bool:
         if outcome is None:
-            self.console.print("Nothing was changed.")
+            self.screen.print("Nothing was changed.")
             return False
         before = self.store.load()
         self.store.save(outcome.state, label=sentence)
-        show_change(self.console, verb, outcome, self.now)
+        show_change(self.screen, verb, outcome, self.now)
         self._show_changed(before, outcome.state, outcome.moved, [outcome.task])
         return True
 
@@ -225,9 +225,10 @@ class Donna:
         self, before: State, after: State, moved: list[Moved], subjects: list[Task | None]
     ) -> None:
         """What went to another day, then the new timetable."""
-        show_moves(self.console, [m for m in moved if m.changed_day], self.now)
+        self.screen.changed([task.id for task in subjects if task])
+        show_moves(self.screen, [m for m in moved if m.changed_day], self.now)
         if moved:
-            self.console.print('  To take this back: donna "undo"', style="dim")
+            self.screen.undo_hint()
         today = self.now.date()
         days = set()
         for task in subjects:
@@ -241,7 +242,7 @@ class Donna:
         if today in changed or not days:
             days |= set(changed[:1])
         for day in sorted(days):
-            show_day(self.console, after, day, self.now, self.settings.on(after))
+            self.screen.show_day(after, day, self.now, self.settings.on(after))
 
     # Viewing and undo
 
@@ -262,7 +263,7 @@ class Donna:
         if asked:
             first, count = asked[0], (asked[1] - asked[0]).days + 1
             if count > MAX_DAYS_SHOWN:
-                self.console.print(f"That's {count} days, so here are the first {MAX_DAYS_SHOWN}.")
+                self.screen.print(f"That's {count} days, so here are the first {MAX_DAYS_SHOWN}.")
                 count = MAX_DAYS_SHOWN
         elif view == "tomorrow":
             first = today + timedelta(days=1)
@@ -274,33 +275,46 @@ class Donna:
             first = today + timedelta(days=(WEEKDAYS.index(view) - today.weekday()) % 7)
         last = first + timedelta(days=count - 1)
         state = with_later_repeats(self._load(), first, last, self.now, self.settings)
-        show_days(self.console, state, first, count, self.now, self.settings.on(state))
+        self.screen.show_days(state, first, count, self.now, self.settings.on(state))
 
     def _undo(self) -> None:
         label = self.store.undo()
         if label is None:
             raise Problem("There's nothing to undo.")
-        self.console.print(f"Undid: [italic]{escape(label)}[/italic]")
+        self.screen.print(f"Undid: [italic]{escape(label)}[/italic]")
         state = self._load()
-        show_day(self.console, state, self.now.date(), self.now, self.settings.on(state))
+        self.screen.show_day(state, self.now.date(), self.now, self.settings.on(state))
 
     # Adding
 
     def _add(self, sentence: str, typed_at: datetime) -> None:
+        items, traits = self._understand(sentence, typed_at)
+        self._add_items(items, traits, sentence, typed_at)
+
+    def _understand(self, sentence: str, typed_at: datetime) -> tuple[list[Item], list[Traits]]:
+        """The new tasks in a sentence, and what clef-flash makes of each."""
         with self._thinking():
             items = self.extractor.new_items(sentence, typed_at)
             # Ask about every item first, so a failure can't leave half a sentence added and saved.
             traits = [self.clef.traits(item.title, sentence) for item in items]
+        for item in items:
+            if item.date == typed_at.date() and not names_today(sentence, item.date):
+                item.date = None  # the model filled it in, so the task may overflow
+        return items, traits
+
+    def _add_items(
+        self, items: list[Item], traits: list[Traits], sentence: str, typed_at: datetime
+    ) -> None:
         calendar = self._calendar()
         original = calendar.original
         added, notes = [], []
         for position, item in enumerate(items):
             try:
-                outcome = self._add_item(calendar, item, traits[position], sentence, typed_at)
+                outcome = self._add_item(calendar, item, traits[position], typed_at)
             except (Problem, CloudError) as problem:
                 if len(items) == 1:
                     raise
-                self.console.print(f"{escape(item.title)} was not added: {escape(str(problem))}")
+                self.screen.print(f"{escape(item.title)} was not added: {escape(str(problem))}")
                 continue
             if outcome:
                 added.append(outcome.task.id)
@@ -315,17 +329,31 @@ class Donna:
         for task_id in added:
             task = state.tasks[task_id]
             verb = "Added repeating" if task.series_id else "Added"
-            show_change(self.console, verb, Outcome(state, task), self.now)
+            show_change(self.screen, verb, Outcome(state, task), self.now)
             if task.series_id:
-                self.console.print(f"  On {self._days(state, state.series[task.series_id])}.")
+                self.screen.print(f"  On {self._days(state, state.series[task.series_id])}.")
         for note in notes:
-            self.console.print(f"  {escape(note)}")
+            self.screen.print(f"  {escape(note)}")
         moved = moves_between(original, state)
         self._show_changed(original, state, moved, [state.tasks[i] for i in added])
 
     def _add_item(
-        self, calendar: Calendar, item: Item, traits: Traits, sentence: str, typed_at: datetime
+        self, calendar: Calendar, item: Item, traits: Traits, typed_at: datetime
     ) -> Outcome | None:
+        new = self._build(item, traits, typed_at)
+        if new is None:
+            return None
+        if isinstance(new, Series):
+            outcome = calendar.add_series(new)
+        else:
+            urgent = bool(traits.urgent.value) and not (new.fixed_start or new.wanted)
+            outcome = calendar.add(new, urgent=urgent)
+        if outcome is None:
+            self.screen.print(f"{escape(item.title)} was not added. Nothing was changed.")
+        return outcome
+
+    def _build(self, item: Item, traits: Traits, typed_at: datetime) -> Task | Series | None:
+        """The task or routine that an item describes, asking for what is missing."""
         guesses = []
 
         def settle(name: str, stated, guess: Guess):
@@ -345,7 +373,7 @@ class Donna:
             item.start_time = item.start_time or item.after_time  # it needs one moment
             guesses.clear()
             if not self._ask_when(item, typed_at):
-                self.console.print(f"{escape(item.title)} was not added, as it has no time.")
+                self.screen.print(f"{escape(item.title)} was not added, as it has no time.")
                 return None
         else:
             stated = None if item.unbreakable is None else not item.unbreakable
@@ -356,13 +384,13 @@ class Donna:
             values["max_chunk"] = item.max_part_minutes
             values["duration"] = item.duration_minutes or self._ask_duration(item.title)
             if not values["duration"]:
-                self.console.print(f"{escape(item.title)} was not added, as it has no duration.")
+                self.screen.print(f"{escape(item.title)} was not added, as it has no duration.")
                 return None
 
         if item.repeat_days:
             if item.movable and values.get("kind") != "reminder" and item.start_time:
                 item.after_time, item.start_time = item.start_time, None
-            series = Series(
+            return Series(
                 0,
                 days=item.repeat_days,
                 start_date=item.date or typed_at.date(),
@@ -372,21 +400,13 @@ class Donna:
                 before=item.before_time,
                 **values,
             )
-            outcome = calendar.add_series(series)
-        else:
-            if item.date == typed_at.date() and not names_today(sentence, item.date):
-                item.date = None  # the model filled it in, so the task may overflow
-            task = Task(0, deadline=self._deadline(item), **values)
-            self._set_time(task, item, typed_at)
-            if item.movable and task.kind == "task" and task.fixed_start:
-                task.wanted, task.fixed_start = task.fixed_start, None
-                if item.date:
-                    task.not_before, task.not_after = day_start(item.date), day_end(item.date)
-            urgent = bool(traits.urgent.value) and not (task.fixed_start or task.wanted)
-            outcome = calendar.add(task, urgent=urgent)
-        if outcome is None:
-            self.console.print(f"{escape(item.title)} was not added. Nothing was changed.")
-        return outcome
+        task = Task(0, deadline=self._deadline(item), **values)
+        self._set_time(task, item, typed_at)
+        if item.movable and task.kind == "task" and task.fixed_start:
+            task.wanted, task.fixed_start = task.fixed_start, None
+            if item.date:
+                task.not_before, task.not_after = day_start(item.date), day_end(item.date)
+        return task
 
     def _days(self, state: State, series: Series) -> str:
         """The days a repeat really landed on, so a misread sentence is easy to spot."""
@@ -422,7 +442,7 @@ class Donna:
             if not answer:
                 return False
             with self._thinking():
-                found = self.extractor.changes(f"Remind me {answer}", self.now)
+                found = self.extractor.changes(f"Remind me {answer}", typed_at)
             item.start_time = found.start_time
             item.date = found.date or item.date
             item.repeat_days = item.repeat_days or found.repeat_days
@@ -488,13 +508,13 @@ class Donna:
             outcome = calendar.pause(aside.title, aside.minutes)
             if aside.minutes:
                 until = self.now + timedelta(minutes=aside.minutes)
-                self.console.print(f"{aside.title} until {until:%-I:%M %p}. The rest moves back.")
+                self.screen.print(f"{aside.title} until {until:%-I:%M %p}. The rest moves back.")
             else:
-                self.console.print(f'{aside.title}. Everything waits until you say "i\'m back".')
+                self.screen.print(f'{aside.title}. Everything waits until you say "i\'m back".')
             outcome.task = None
         elif aside.kind == BACK:
             outcome = calendar.back()
-            self.console.print("Welcome back. Here's the plan from now:")
+            self.screen.print("Welcome back. Here's the plan from now:")
         elif aside.kind == LOST:
             if not aside.since:
                 raise Problem('I couldn\'t tell since when. Try "i did nothing since 3".')
@@ -507,7 +527,7 @@ class Donna:
                 ]
                 kept = self._find(aside.kept, tasks, calendar.state)
             outcome = calendar.lose_time(aside.since, kept)
-            self.console.print("No problem. Here's the plan from now:")
+            self.screen.print("No problem. Here's the plan from now:")
         else:
             if not aside.end:
                 raise Problem('I couldn\'t tell until when. Try "i can work till 11 today".')
@@ -515,7 +535,7 @@ class Donna:
             day = (aside.end - timedelta(minutes=1)).date()
             name = "Today" if day == self.now.date() else f"{day:%A}"
             end = "midnight" if aside.end.time() == time() else f"{aside.end:%-I:%M %p}"
-            self.console.print(f"{name} now runs until {end}.")
+            self.screen.print(f"{name} now runs until {end}.")
         self._finish("", outcome, sentence)
 
     # Changing and reporting
@@ -539,7 +559,7 @@ class Donna:
         if guess.value == ALL_TODAY:
             return ALL_TODAY
         if not self._is_sure(guess):
-            self.console.print(f"I took that to mean {escape(shortlist[guess.value])}?")
+            self.screen.print(f"I took that to mean {escape(shortlist[guess.value])}?")
         return state.tasks[int(guess.value.removeprefix("entry_"))]
 
     def _describe(self, task: Task, state: State) -> str:
@@ -598,7 +618,7 @@ class Donna:
         if task.series_id and whole_series:
             title = task.title
             self._finish("", calendar.cancel_series(task.series_id), sentence)
-            self.console.print(f"Stopped every [bold]{escape(title)}[/bold] from now on.")
+            self.screen.print(f"Stopped every [bold]{escape(title)}[/bold] from now on.")
         else:
             self._finish("Cancelled", calendar.cancel(task.id), sentence)
 
@@ -644,11 +664,11 @@ class Donna:
         if sweep.last > sweep.first:
             day += f" to {sweep.last:%a %-d %b}"
         titles = escape(", ".join(outcome.cleared))
-        self.console.print(f"Cleared {' '.join([day, *said])}: [bold]{titles}[/bold].")
+        self.screen.print(f"Cleared {' '.join([day, *said])}: [bold]{titles}[/bold].")
         outcome.moved = [m for m in outcome.moved if m.task.status in ("active", "waiting")]
         self._finish("", outcome, sentence)
         if not outcome.moved:
-            self.console.print('  To take this back: donna "undo"', style="dim")
+            self.screen.undo_hint()
 
     def _named(self, name: str, state: State, start: datetime, end: datetime | None):
         """The blocks of the thing with this name in a stretch of time, on its first day there."""
@@ -714,7 +734,7 @@ class Donna:
                 state = calendar.original  # they left this one as it was
             calendar = Calendar(state, self.now, self.settings, self.asker)
         outcome = Outcome(calendar.state, None, moves_between(original, calendar.state), notes)
-        self.console.print("No problem. Here's the new plan:")
+        self.screen.print("No problem. Here's the new plan:")
         self._finish("", outcome, sentence)
 
 

@@ -379,6 +379,7 @@ class Calendar:
         task = self.state.tasks[task_id]
         if task.status == "done" and not change.extra:
             raise Problem(f"{task.title} is already over. If you didn't do it, say you missed it.")
+        was_fixed = task.fixed_start is not None
         current = under_way(self.state, self.now)
         if current and current.task_id == task_id and (change.duration or 0) > task.duration:
             # Making it longer while doing it is the same as needing more time.
@@ -419,7 +420,7 @@ class Calendar:
                 if b.task_id != task_id or b.state != "planned" or b.start < self.now
             ]
         if change.movable and task.fixed_start:
-            if any(b.start < self.now for b in self.state.blocks_of(task_id)):
+            if was_fixed and any(b.start < self.now for b in self.state.blocks_of(task_id)):
                 raise Problem(f"{task.title} has already started, so it stays where it is.")
             self._free_to_move(self.state, task_id)
         if change.duration and self.state.remaining(task) <= 0:
@@ -428,6 +429,66 @@ class Calendar:
             self._run_over(task, change.extra)
         if task.status in ("done", "parked", "waiting"):
             task.status, task.confirmed = "active", False
+        return self._settle(task_id)
+
+    def edit(self, task_id: int, new: Task, retimed: bool) -> Outcome | None:
+        """Give a task all of another's values, as when a form is saved.
+
+        `retimed` says whether its times are new. If not, they're left alone.
+        """
+        task = self.state.tasks[task_id]
+        if task.kind != new.kind:
+            raise Problem("A task can't become a reminder, or the reverse. Add a new one instead.")
+        if task.status == "done":
+            raise Problem(f"{task.title} is already over. If you didn't do it, say you missed it.")
+        now_on = any(b.start < self.now < b.end for b in self.state.blocks_of(task_id, "planned"))
+        if retimed:
+            if now_on:
+                raise Problem(f"{task.title} has already started, so its time can't change.")
+            start = new.fixed_start or new.wanted
+            if start and start < self.now:
+                raise Problem(f"{start:%a %-d %b %-I:%M %p} has already passed.")
+            for name in ("fixed_start", "wanted", "after", "before", "not_before", "not_after"):
+                setattr(task, name, getattr(new, name))
+            first = task.not_before or task.wanted or self.now
+            task.pool_since = max(first.date(), self.now.date())
+        for name in ("title", "priority", "demand", "splittable", "max_chunk", "deadline"):
+            setattr(task, name, getattr(new, name))
+        task.guesses = list(new.guesses)
+        if task.kind == "reminder":
+            task.status = "active"
+            return self._outcome(task_id)
+        extra = new.duration - task.duration
+        if now_on and extra > 0:
+            self._run_over(task, extra)
+        else:
+            task.duration = new.duration
+            if self.state.remaining(task) <= 0:
+                return self.done(task_id)
+        if task.fixed_start or not now_on:
+            self._drop_planned(task_id)
+        task.status, task.confirmed = "active", False
+        return self._settle(task_id)
+
+    def edit_series(self, series_id: int, new: Series) -> Outcome:
+        """Give a routine all of another's values, from its next day on."""
+        series = self.state.series[series_id]
+        kept = {"id": series.id, "start_date": series.start_date, "active": series.active}
+        self.state.series[series_id] = replace(new, **kept)
+        return self._refill(series_id)
+
+    def pin(self, task_id: int) -> Outcome | None:
+        """Fix a pool task at the time it has now."""
+        task = self.state.tasks[task_id]
+        planned = self.state.blocks_of(task_id, "planned")
+        if task.kind != "task" or task.fixed_start:
+            raise Problem(f"{task.title} is already fixed.")
+        if not planned:
+            raise Problem(f"{task.title} has no time to fix it at yet.")
+        if planned[0].start < self.now:
+            raise Problem(f"{task.title} has already started, so it stays where it is.")
+        task.fixed_start, task.wanted, task.status = planned[0].start, None, "active"
+        self._drop_planned(task_id)
         return self._settle(task_id)
 
     def _run_over(self, task: Task, minutes: int) -> None:
@@ -520,6 +581,10 @@ class Calendar:
             series.after, series.start = series.start, None
         if change.day and not change.days:
             series.days = [change.day.weekday()]
+        return self._refill(series_id)
+
+    def _refill(self, series_id: int) -> Outcome:
+        """Put a changed routine's upcoming days back on the calendar."""
         self._remove_upcoming(series_id)
         notes = refresh(self.state, self.now, self.settings)
         rebuild(self.state, self.now, self.settings, keep_until=self._soon())

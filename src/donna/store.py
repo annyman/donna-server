@@ -167,7 +167,6 @@ class Store:
                 f" VALUES ({', '.join(':' + c for c in columns)})",
                 rows[name],
             )
-        self.db.execute("UPDATE meta SET version = version + 1")
 
     def _record(self, action: str, sentence: str | None, new: dict[str, list[dict]]) -> None:
         """Log a change. The first entry holds the whole calendar, as there's nothing before it."""
@@ -198,7 +197,9 @@ class Store:
             rows = _rows(state)
             self._record("change" if label else "refresh", label, rows)
             self._write(rows)
-        self.version += 1
+            if label:  # upkeep can always be done again, so it mustn't get in anyone's way
+                self.db.execute("UPDATE meta SET version = version + 1")
+        self.version += bool(label)
         log.debug(
             "saved %d tasks and %d blocks, undo as %r", len(state.tasks), len(state.blocks), label
         )
@@ -212,8 +213,18 @@ class Store:
             rows = _rows(_state(json.loads(row["state"])))
             self._record("undo", row["label"], rows)
             self._write(rows)
+            self.db.execute("UPDATE meta SET version = version + 1")
             self.db.execute("DELETE FROM history WHERE id = ?", (row["id"],))
         return row["label"]
+
+    def last_label(self) -> str | None:
+        """What undo would take back."""
+        row = self.db.execute("SELECT label FROM history ORDER BY id DESC LIMIT 1").fetchone()
+        return row and row["label"]
+
+    def changes_seen(self) -> int:
+        """Goes up with every real change, upkeep included."""
+        return self.db.execute("SELECT COALESCE(MAX(id), 0) FROM log").fetchone()[0]
 
     def inbox(self) -> list[tuple[int, datetime, str]]:
         rows = self.db.execute("SELECT * FROM inbox ORDER BY id")

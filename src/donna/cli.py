@@ -14,6 +14,7 @@ from .config import ConfigError, database_path, load_credentials, load_settings
 from .decide import Clef
 from .extract import Extractor
 from .store import ConflictError, Store
+from .views import Screen
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +127,6 @@ def start(console: Console) -> Donna:
         settings,
         Clef(credentials),
         Extractor(credentials),
-        console,
+        Screen(console),
         Terminal(console),
     )
