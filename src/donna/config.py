@@ -85,7 +85,8 @@ class Credentials:
 class Server:
     port: int
     hosts: list[str]  # other names it may be reached by
-    site: Path | None  # the web UI's files, once there are any
+    site: Path  # where the web UI's files are, once there are any
+    own_site: bool = False  # the user chose that place, and looks after it
 
 
 def config_dir() -> Path:
@@ -95,8 +96,11 @@ def config_dir() -> Path:
 def database_path() -> Path:
     if override := os.environ.get("DONNA_DB"):
         return Path(override)
-    base = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
-    return Path(base) / "donna" / "donna.db"
+    return data_dir() / "donna.db"
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "donna"
 
 
 def _parse_window(day: str, raw: object) -> Window:
@@ -174,7 +178,8 @@ def load_server(repo: Path = REPO) -> Server:
     return Server(
         int(port),
         [name.strip() for name in setting("DONNA_HOSTS", "").split(",") if name.strip()],
-        Path(site).expanduser() if site else None,
+        Path(site).expanduser() if site else data_dir() / "web",
+        own_site=bool(site),
     )
 
 

@@ -67,6 +67,23 @@ class Guard:
         await self.app(scope, receive, send)
 
 
+class Site(StaticFiles):
+    """The web UI. Files named after their contents can be kept, and the rest is asked for anew."""
+
+    async def check_config(self) -> None:
+        pass  # a missing folder is no mistake here, only a missing page
+
+    async def get_response(self, path: str, scope) -> Response:
+        if path in ("", ".") and not (Path(self.directory) / "index.html").exists():
+            return PlainTextResponse("Donna is running. For the web UI, run: donna-server web\n")
+        reply = await super().get_response(path, scope)
+        kept = path.startswith("assets/")
+        reply.headers["Cache-Control"] = (
+            "public, max-age=31536000, immutable" if kept else "no-cache"
+        )
+        return reply
+
+
 class Changes:
     """Tells everyone who is listening when the calendar changes."""
 
@@ -215,8 +232,10 @@ def create_app(desk: Desk, hosts: set[str] = frozenset(), site: Path | None = No
         Route("/api/stop", post(desk.stop), methods=["POST"]),
         Route("/api/hear", hear, methods=["POST"]),
     ]
-    if site and site.is_dir():
-        routes.append(Mount("/", StaticFiles(directory=site, html=True)))
+    if site:
+        # It may be fetched later on, while the server runs.
+        files = Site(directory=site, html=True, check_dir=False)
+        routes.append(Mount("/", files))
     else:
         routes.append(Route("/", hello))
     app = Starlette(

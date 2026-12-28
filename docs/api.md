@@ -28,12 +28,13 @@ Everything is JSON at `http://localhost:4747/api`. Times are the PC's own, witho
 | `read` | `sentence`: the same, but new tasks come back as `understood`, to correct and then `add` |
 | `add` | `tasks`: a list of tasks, as below. One change, however many |
 | `edit` | `id` or `task`, `set`: only the values to change, null to take one away. `every`: true for all repeats |
-| `move` | `id`, `to`: a new start. A fixed task stays fixed, any other takes it as a wish |
+| `move` | `id`, `to`: a new start. A fixed task stays fixed, any other takes it as a wish. `every` moves the whole routine |
 | `pin`, `unpin` | `id`: make it fixed where it is, or pre-emptive |
 | `cancel` | `id`, `every` |
 | `done` | `id` |
 | `missed` | `id`, `minutes_left` if part was done |
 | `more` | `id`, `minutes` |
+| `resize` | `id`, `to`: a new end for a task that is in one piece |
 | `break` | `title` and `minutes`, both optional. Without `minutes` it lasts until `back` |
 | `back`, `undo` | |
 | `waiting`, `forget` | `id` of a waiting sentence: try it again, or drop it. `waiting` alone takes the first |
@@ -45,7 +46,8 @@ A client passes on what the user typed, and never has to read it:
 - **`task`** instead of `id`: a name, part of one, or an id as text. Empty means the task that is on now. If
   several fit, the reply is a question.
 - **`fields`** instead of `tasks` or `set`: lines as typed, such as `{"title": "Gym", "length": "1h", "at": "6pm"}`.
-  They are those of `/form`, and also `at` (a fixed start), `around` (a wished one) and `max_part`.
+  They are those of `/form`, and also `at` (a fixed start), `around` (a wished one), `max_part`,
+  `deadline_day` and `deadline_time`.
 - **`phrase`** for `move`, `more` and `break`: such as `gym fri 6pm`, `30m drawing` or `tea 20m`.
 - **`left`** for `missed`: such as `30m`.
 - **`otherwise`**: a sentence to read instead if any of these isn't clear.
@@ -67,24 +69,31 @@ only `undo` can help. Add `"dev": true` to get the steps that were taken as `log
 
 `POST /preview` takes `{"change": {...}, "from": date, "days": 1}` with any action from `add` to `more`
 except `missed`. It gives the plan as it would be, `landed` (where the task goes), `moved` (what else
-changes), and `summary`, which says the same in a few lines.
+changes), and `summary`, which says the same in a few lines. In its `days`, each block says if it is
+`new`, if it `moved`, and when it `was` before.
 
 ## Days
 
 Each day has its `hours`, `blocks`, `reminders` and `free` time, all in order. A block says if it is
 `past`, `now` or `next`, which `part` of how many it is, and the minutes of each of its `rounds`, or null
-if it has no breaks.
+if it has no breaks. `work` is the minutes of work that day.
+
+`current` also has `minutes_left` and its `progress`: which `round` of how many `rounds`, the `sizes` of
+them and the minutes `done` in each, and `rest_left` if you're in a short break. `next` has
+`minutes_until`.
 
 ## Forms
 
 `POST /form` takes the `form` so far (nothing for a new task), an `id` and `every` if it is for a task
-there already, and `fields` that were typed since. Nothing is saved. It returns:
+there already, and `fields` that were typed since. `also` can list other new tasks to be saved with it.
+Nothing is saved. It returns:
 
 - `form`: to send back next time, or to save as one of the `tasks` of `add` or the `set` of `edit`.
 - `lines`: each with a `name`, the `text` to show, and a `hint` about what can be typed.
 - `problems`: by line, why it couldn't be read. Such a line keeps its old value.
 - `missing`: the `name` of the next line that has to be filled in and a `text` to ask for it, or null.
-- `summary`: where the task would go and what would move.
+- `status` and `summary`: what saving would lead to, where the task would go and what would move.
+- `plan`: the plan as it would be, if you send `days` and maybe `from`.
 
 ## A task
 

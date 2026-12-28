@@ -274,6 +274,29 @@ def day_view(state: State, day: date, now: datetime, settings: Settings) -> dict
         "blocks": [block_view(state, b, now, settings) for b in day_blocks(state, day)],
         "free": [[moment(a), moment(b)] for a, b in free_time(state, day, now, settings)],
         "reminders": sorted(reminders, key=lambda r: r["time"]),
+        "work": sum(
+            b.effort for b in day_blocks(state, day) if state.tasks[b.task_id].kind == "task"
+        ),
+    }
+
+
+def _progress(block: Block, now: datetime, settings: Settings) -> dict:
+    """How far a block is: the minutes done in each round, and the rest you're in, if any."""
+    sizes = _rounds(block, settings.round_minutes) or [block.effort]
+    number, into = 1, minutes_between(block.start, now)
+    if block.work is not None:
+        lap = settings.round_minutes + settings.rest_minutes
+        laps, into = divmod(into, lap)
+        number = min(laps + 1, len(sizes))
+        into = into if laps < len(sizes) else sizes[-1]
+    size = sizes[number - 1]
+    resting = block.work is not None and into >= size and number < len(sizes)
+    return {
+        "round": number,
+        "rounds": len(sizes),
+        "rest_left": lap - into if resting else 0,
+        "sizes": sizes,
+        "done": [*sizes[: number - 1], min(into, size), *[0] * (len(sizes) - number)],
     }
 
 
@@ -295,8 +318,10 @@ def now_view(state: State, now: datetime, settings: Settings) -> dict:
     if current:
         view["current"] = block_view(state, current, now, settings)
         view["current"]["minutes_left"] = minutes_between(now, current.end)
+        view["current"]["progress"] = _progress(current, now, settings)
     if following:
         view["next"] = block_view(state, following, now, settings)
+        view["next"]["minutes_until"] = minutes_between(now, following.start)
     return view
 
 

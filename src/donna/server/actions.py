@@ -13,7 +13,7 @@ from ..calendar import Change, Outcome, Problem
 from ..config import Settings
 from ..decide import ClefError, TooLong
 from ..extract import CloudError, Unreadable
-from ..model import State, Task
+from ..model import State, Task, minutes_between
 from ..typed import Unclear, read_day, read_length, read_when
 from . import wire
 from .form import lines_of, read_strictly
@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 
 
 MAX_DAYS = 42
+SHORTEST = 5  # minutes a task can be shrunk to by hand
 
 
 class NeedAnswer(Exception):
@@ -300,6 +301,9 @@ class Actions(Donna):
         to = wire.checked(body, "to", wire.read_moment, "a time such as 2026-12-31T13:30")
         if to is None:
             raise BadRequest("to should be a time such as 2026-12-31T13:30")
+        if body.get("every"):
+            change = {"id": _number(body, "id"), "set": {"time": f"{to:%H:%M}"}, "every": True}
+            return self._do_edit(change, typed_at)
 
         def move(calendar, task: Task) -> Outcome | None:
             movable = None if task.fixed_start else True
@@ -323,6 +327,23 @@ class Actions(Donna):
         day = day or (start.date() if start else today)
         to = wire.moment(datetime.combine(day, at))
         return self._do_move({"id": task.id, "to": to}, typed_at)
+
+    def _do_resize(self, body: dict, typed_at: datetime) -> bool:
+        """Drag the end of a task that is in one piece. Breaks inside it aren't work."""
+        to = wire.checked(body, "to", wire.read_moment, "a time such as 2026-12-31T13:30")
+        if to is None:
+            raise BadRequest("to should be a time such as 2026-12-31T13:30")
+        state = self._load()
+        task = self._task(state, body)
+        planned = state.blocks_of(task.id, "planned")
+        if len(planned) != 1:
+            raise Problem(f"{task.title} isn't in one piece, so change its length instead.")
+        (block,) = planned
+        span = minutes_between(block.start, to)
+        work = span if block.work is None else self.settings.work_in(max(span, 0))
+        minutes = task.duration + max(work, SHORTEST) - block.effort
+        body = {"id": task.id, "set": {"minutes": minutes}, "every": body.get("every")}
+        return self._do_edit(body, typed_at)
 
     def _do_pin(self, body: dict, typed_at: datetime) -> bool:
         return self._on(body, "Fixed", "Fix", lambda c, task: c.pin(task.id))

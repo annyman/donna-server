@@ -12,6 +12,7 @@ from test_app import CREDENTIALS, Rig
 from donna.config import Settings
 from donna.server import main as server_main
 from donna.server.desk import Desk
+from donna.server.site import SiteError, fetch
 from donna.server.web import Changes, create_app
 from donna.store import Store
 
@@ -664,6 +665,8 @@ def pc(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(server_main, "answers", lambda _: pc.active or pc.terminal)
     monkeypatch.setattr(server_main, "_in_use", lambda _: pc.active or pc.terminal or pc.other)
     monkeypatch.setattr(server_main, "_clef", lambda *_: "ready")
+    monkeypatch.setattr(server_main, "fetch", lambda folder: folder.mkdir(parents=True))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
 
     def donna_server(*words, code=0):
         monkeypatch.setattr("sys.argv", ["donna-server", *words])
@@ -977,3 +980,132 @@ def test_nothing_is_said_twice_when_a_question_is_answered(client):
     assert "I took that as: add?" in [m["text"] for m in reply["messages"]]
     reply = client.answer(reply, "1h")
     assert "I took that as: add?" not in [m["text"] for m in reply["messages"]]
+
+
+# For the web UI
+
+
+def test_progress_through_the_rounds(client):
+    client.add("Read", 50)
+
+    def progress(minutes):
+        client.rig.now = client.rig.now.replace(minute=minutes)
+        return client.http.get("/api/now").json()["current"]["progress"]
+
+    found = progress(10)
+    assert (found["round"], found["rounds"], found["rest_left"]) == (1, 3, 0)
+    assert found["sizes"] == [20, 20, 10] and found["done"] == [10, 0, 0]
+    assert progress(22)["rest_left"] == 3 and progress(22)["done"] == [20, 0, 0]
+    assert progress(30)["round"] == 2 and progress(30)["done"] == [20, 5, 0]
+    assert progress(59)["done"] == [20, 20, 9]
+
+
+def test_progress_without_rounds(client):
+    client.add("Gym", fixed=True, time="09:00")
+    client.rig.now += timedelta(minutes=15)
+    found = client.http.get("/api/now").json()
+    assert found["current"]["progress"]["done"] == [15]
+    client.add("Read", fixed=True, time="12:00")
+    assert client.http.get("/api/now").json()["next"]["minutes_until"] == 165
+
+
+def test_a_form_shows_the_plan_with_other_new_tasks(client):
+    client.add("Read")
+    gym = {"title": "Gym", "minutes": 60, "fixed": True, "time": "09:00"}
+    reply = form(client, also=[gym], days=1)
+    assert reply["missing"] and reply["status"] is None
+    (day,) = reply["plan"]["days"]
+    seen = [(b["task"]["title"], b["new"], b["moved"], b["was"]) for b in day["blocks"]]
+    assert seen == [("Gym", True, False, None), ("Read", False, True, "2026-12-28T09:00")]
+    typed = {"title": "Draw", "length": "30m"}
+    reply = form(client, also=[gym], days=1, fields=typed)
+    assert reply["status"] == "done" and len(reply["plan"]["days"][0]["blocks"]) == 3
+    assert day["work"] == 120
+    reply = form(client, fields={"title": "Class", "length": "1h", "at": "9am"})
+    assert reply["status"] == "done" and reply["plan"] is None
+    assert client.times() == ["Read 09:00-10:10"]
+
+
+def test_dragging_the_end_of_a_task(client):
+    read = client.add("Read")
+    client.do("resize", id=read, to="2026-12-28T10:50")  # 5 rounds with 4 breaks end at 10:55
+    assert client.times() == ["Read 09:00-10:50"]
+    client.do("resize", id=read, to="2026-12-28T08:00")
+    assert client.times() == ["Read 09:00-09:05"]
+    gym = client.add("Gym", fixed=True, time="18:00")
+    client.do("resize", id=gym, to="2026-12-28T18:45")
+    assert client.times()[1] == "Gym 18:00-18:45"
+    long = client.add("Long", 240)
+    client.do("resize", "failed", id=long, to="2026-12-28T18:45")
+
+
+def test_dragging_a_whole_routine(client):
+    gym = client.add("Gym", fixed=True, time="18:00", repeat=[0, 1, 2])
+    client.do("move", id=gym, to="2026-12-28T17:00", every=True)
+    assert client.times() == client.times(1) == ["Gym 17:00-18:00"]
+    client.do("move", id=gym, to="2026-12-28T16:00")
+    assert client.times() == ["Gym 16:00-17:00"] and client.times(1) == ["Gym 17:00-18:00"]
+
+
+def test_the_web_ui_is_served_once_it_is_there(client, tmp_path):
+    site = tmp_path / "web"
+    http = TestClient(create_app(client.desk, site=site), base_url="http://localhost:4747")
+    assert "donna-server web" in http.get("/").text
+    (site / "assets").mkdir(parents=True)
+    (site / "index.html").write_text("<p>Hi")
+    (site / "assets" / "a.js").write_text("1")
+    assert http.get("/").text == "<p>Hi" and http.get("/").headers["cache-control"] == "no-cache"
+    assert "immutable" in http.get("/assets/a.js").headers["cache-control"]
+    assert http.get("/nothing").status_code == 404
+    assert http.get("/api/plan").status_code == 200
+
+
+def test_fetching_the_web_ui(tmp_path):
+    source, folder = tmp_path / "source", tmp_path / "data" / "web"
+
+    def git(*words):
+        who = ["-c", "user.name=a", "-c", "user.email=a@b"]
+        subprocess.run(["git", "-C", source, *who, *words], check=True, capture_output=True)
+
+    source.mkdir()
+    git("init", "-b", "built")
+    for text in ("one", "two"):
+        (source / "index.html").write_text(text)
+        git("add", ".")
+        git("commit", "-m", text)
+        fetch(folder, str(source))
+        assert (folder / "index.html").read_text() == text
+    with pytest.raises(SiteError):
+        fetch(folder, str(tmp_path / "nowhere"))
+    assert (folder / "index.html").read_text() == "two"
+    assert [p.name for p in folder.parent.iterdir()] == ["web"]
+    assert [p.name for p in folder.iterdir()] == ["index.html"]
+
+
+def test_the_web_ui_comes_with_installing(pc, monkeypatch):
+    assert "Getting the web UI" in pc.do("install")
+    assert "Getting the web UI" not in pc.do("restart")
+
+    def fails(folder):
+        raise SiteError("no internet")
+
+    monkeypatch.setattr(server_main, "fetch", fails)
+    assert "no internet" in pc.do("web", code=1)
+    (pc.home / ".local/share/donna/web").rmdir()
+    assert "works without it" in pc.do("restart")
+    assert pc.active
+
+
+def test_the_day_and_the_time_of_a_deadline_can_be_typed_apart(client):
+    def deadline(before, **typed):
+        found = form(client, form=before, fields=typed)["form"]
+        return found, (found["deadline_date"], found["deadline_time"])
+
+    task, both = deadline({"title": "Read"}, deadline_time="6pm")
+    assert both == ("2026-12-28", "18:00")
+    task, both = deadline(task, deadline_day="wed")
+    assert both == ("2026-12-30", "18:00")
+    _, both = deadline(task, deadline_time="")
+    assert both == ("2026-12-30", None)
+    _, both = deadline(task, deadline_day="")
+    assert both == (None, None)

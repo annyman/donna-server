@@ -342,16 +342,43 @@ class Desk:
         if not isinstance(body, dict) or not isinstance(body.get("change"), dict):
             raise BadRequest("send an object with a change")
         action = body["change"].get("action")
-        if action not in ("add", "edit", "move", "pin", "unpin", "cancel", "more", "done"):
+        if action not in (
+            "add",
+            "edit",
+            "move",
+            "pin",
+            "unpin",
+            "cancel",
+            "more",
+            "done",
+            "resize",
+        ):
             raise BadRequest(f"can't preview {action!r}")
-        now, settings = self.now, self.settings()
-        first = wire.checked(body, "from", date.fromisoformat, "a date") or now.date()
-        count = wire.checked(body, "days", wire.whole(1, MAX_DAYS), f"from 1 to {MAX_DAYS}") or 1
+        first, count = self._range(body)
         change = {k: v for k, v in body["change"].items() if k != "otherwise"}
         before, after, found = self._try_out(change)
+        plan = self._plan_after(before, after, found["tasks"], first, count)
+        return {**plan, **found, "moved": _moved(before, after, found["tasks"])}
+
+    def _plan_after(
+        self, before: State, after: State, about: list[int], first: date, count: int
+    ) -> dict:
+        """The plan as it would be. Its blocks say if they are `new`, or where they were before."""
+        now, settings = self.now, self.settings()
         view = with_later_repeats(after, first, first + timedelta(days=count - 1), now, settings)
         plan = wire.plan_view(view, first, count, now, settings.on(view))
-        return {**plan, **found, "moved": _moved(before, after, found["tasks"])}
+        for day in plan["days"]:
+            for block in day["blocks"]:
+                task_id = block["task"]["id"]
+                old = before.blocks_of(task_id) if task_id in before.tasks else []
+                there = {(wire.moment(b.start), wire.moment(b.end)) for b in old}
+                moved = (block["start"], block["end"]) not in there and task_id in before.tasks
+                part = block["part"] - 1
+                block["new"] = task_id in about
+                block["moved"] = moved and task_id not in about and task_id in after.tasks
+                known = moved and part < len(old)
+                block["was"] = wire.moment(old[part].start) if known else None
+        return plan
 
     def _try_out(self, change: dict) -> tuple[State, State, dict]:
         """The calendar before and after a change that isn't saved, and what came of it."""
@@ -387,6 +414,7 @@ class Desk:
         """A task as lines to type into: a new one, one with an id, or a form sent back.
 
         `fields` holds what was typed. It says what's still missing, and what saving would do.
+        `also` holds other new tasks that would be saved with it, and `days` asks for the plan.
         """
         if not isinstance(body, dict):
             raise BadRequest("send an object")
@@ -402,22 +430,41 @@ class Desk:
             raise BadRequest("form should be an object")
         form, problems = read_fields({**current, **given}, body.get("fields") or {}, today)
         lacks = missing(form)
-        summary = []
-        if not lacks:
-            wire.read_task(form)  # a form that makes no sense is the client's fault
-            change = {"action": "add", "tasks": [form]}
-            if task_id is not None:
-                every = bool(body.get("every"))
-                change = {"action": "edit", "id": task_id, "set": form, "every": every}
-            if task_id is None or form != current:
-                summary = self._try_out(change)[2]["summary"]
-        return {
+        also = body.get("also") or []
+        if not isinstance(also, list):
+            raise BadRequest("also should be a list of tasks")
+        reply = {
             "form": form,
             "lines": lines_of(form, today),
             "problems": problems,
             "missing": lacks,
-            "summary": summary,
+            "status": None,  # what saving would lead to: done, question or failed
+            "summary": [],
+            "plan": None,
         }
+        change = {"action": "add", "tasks": also} if also else None
+        if not lacks:
+            wire.read_task(form)  # a form that makes no sense is the client's fault
+            change = {"action": "add", "tasks": [*also, form]}
+            if task_id is not None:
+                every = bool(body.get("every"))
+                change = {"action": "edit", "id": task_id, "set": form, "every": every}
+                if form == current:
+                    change = None
+        if change is None:
+            return reply
+        before, after, found = self._try_out(change)
+        if not lacks:
+            reply |= {"status": found["status"], "summary": found["summary"]}
+        if body.get("days") is not None:
+            first, count = self._range(body)
+            reply["plan"] = self._plan_after(before, after, found["tasks"], first, count)
+        return reply
+
+    def _range(self, body: dict) -> tuple[date, int]:
+        first = wire.checked(body, "from", date.fromisoformat, "a date") or self.now.date()
+        days = wire.checked(body, "days", wire.whole(1, MAX_DAYS), f"from 1 to {MAX_DAYS}")
+        return first, days or 1
 
     def _state(self) -> State:
         store = Store(self.path)

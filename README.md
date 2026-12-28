@@ -7,7 +7,7 @@ has no screen of its own: these show what it sends, and send it what you want.
 have to work out the same thing, it belongs in this repo.
 
 - [donna-cli](https://github.com/annyman/donna-cli): the `donna` command
-- [donna-web](https://github.com/annyman/donna-web): the web UI, for the PC and phone (only a mockup so far)
+- donna-web: the web UI, for the PC and phone
 
 ## Install on Fedora
 
@@ -29,6 +29,7 @@ folder where it is, because Donna reads `.env` from it. Then install
 
 ```
 donna-server status       # is it running, and can it reach what it needs?
+donna-server web          # get the latest web UI
 donna-server stop
 donna-server start
 donna-server restart      # after a git pull
@@ -56,9 +57,9 @@ mkdir -p ~/.local/share/donna ~/.config/donna
 docker compose up -d
 ```
 
-It uses the same calendar file as before. Update it with `docker compose pull && docker compose up -d`,
-and use `docker compose logs`, `stop` and `restart` in place of the `donna-server` commands. Set `TZ` if
-you aren't in India. For your phone, add your PC's Tailscale name to `.env` as `DONNA_HOSTS`, because
+It uses the same calendar file as before, and the web UI if `donna-server web` has put it there. Update
+it with `docker compose pull && docker compose up -d`, and use `docker compose logs`, `stop` and
+`restart` in place of the `donna-server` commands. Set `TZ` if you aren't in India. For your phone, add your PC's Tailscale name to `.env` as `DONNA_HOSTS`, because
 the container can't find it by itself.
 
 ## Settings

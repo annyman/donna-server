@@ -18,6 +18,7 @@ import uvicorn
 from ..config import ConfigError, database_path, load_credentials, load_server
 from ..config import Server as ServerSettings
 from .desk import Desk
+from .site import SiteError, fetch
 from .web import create_app
 
 HELP = """\
@@ -29,6 +30,7 @@ In the background:
   donna-server stop         until you start it or log in again
   donna-server restart      after a git pull
   donna-server status       is it running, and can it reach what it needs?
+  donna-server web          get the latest web UI
   donna-server logs         what it said lately. Add -f to keep watching
 
 In this terminal, until you press Ctrl-C:
@@ -129,6 +131,27 @@ def _taken(port: int) -> str:
         f"Donna is already running at http://localhost:{port}, started from a terminal.\n"
         "Press Ctrl-C there to stop it."
     )
+
+
+def get_site(server: ServerSettings) -> None:
+    """The first time, get the web UI. Donna also works without it."""
+    if server.own_site or server.site.is_dir():
+        return
+    print("Getting the web UI...")
+    try:
+        fetch(server.site)
+    except (SiteError, OSError) as error:
+        print(f"{error}\nDonna works without it. To try again: donna-server web")
+
+
+def web(server: ServerSettings) -> None:
+    if server.own_site:
+        sys.exit(f"DONNA_SITE is set, so I leave {server.site} to you.")
+    try:
+        fetch(server.site)
+    except SiteError as error:
+        sys.exit(str(error))
+    print(f"The web UI is up to date: http://localhost:{server.port}")
 
 
 def install(port: int) -> None:
@@ -250,7 +273,11 @@ def main() -> None:
     try:
         server = load_server()
         match words:
+            case ["web"]:
+                web(server)
             case [name] if name in BACKGROUND:
+                if name in ("install", "start", "restart"):
+                    get_site(server)
                 BACKGROUND[name](server.port)
             case ["logs", *flags] if flags in ([], ["-f"]):
                 logs(follow=bool(flags))

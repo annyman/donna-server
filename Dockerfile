@@ -5,7 +5,8 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --no-cache-dir .
-ENV DONNA_DB=/data/donna.db XDG_CONFIG_HOME=/config PYTHONUNBUFFERED=1
+# The web UI is looked for next to the calendar, where `donna-server web` puts it.
+ENV DONNA_DB=/data/donna.db DONNA_SITE=/data/web XDG_CONFIG_HOME=/config PYTHONUNBUFFERED=1
 RUN mkdir -p /data /config/donna && chown -R 1000:1000 /data /config
 USER 1000:1000
 VOLUME /data

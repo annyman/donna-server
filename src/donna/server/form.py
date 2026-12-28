@@ -37,8 +37,8 @@ LINES = {
     "repeat": "day, weekdays, or mon,wed,fri",
     "until": "the last day it repeats, such as 1 mar",
 }
-# Shortcuts that fill in more than one line: a fixed start, a wished one, and the longest part.
-MORE = ("at", "around", "max_part")
+# Other ways to fill them in: a fixed start, a wished one, the longest part, and half a deadline.
+MORE = ("at", "around", "max_part", "deadline_day", "deadline_time")
 
 
 # Reading
@@ -114,6 +114,13 @@ def _read_line(form: dict, name: str, text: str, today: date) -> dict:
                 "deadline_date": (day or today).isoformat(),
                 "deadline_time": at and f"{at:%H:%M}",
             }
+        case "deadline_day":
+            if empty:
+                return {"deadline_date": None, "deadline_time": None}
+            return {"deadline_date": read_day(text, today).isoformat()}
+        case "deadline_time":
+            day = form["deadline_date"] or (None if empty else today.isoformat())
+            return {"deadline_date": day, "deadline_time": moment()}
         case "repeat":
             return {"repeat": [] if empty else read_days(text)}
 
