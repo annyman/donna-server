@@ -626,24 +626,136 @@ def test_listeners_hear_about_changes(client, monkeypatch):
 # Running in the background
 
 
-def test_installing(monkeypatch, tmp_path, capsys):
-    ran = []
+class Pc:
+    """A PC with systemd, where Donna may be running."""
+
+    def __init__(self, home):
+        self.home, self.ran = home, []
+        self.active = self.enabled = self.terminal = self.other = False
+        self.starts = True
+
+    def run(self, words, **_):
+        self.ran.append(words)
+        if words[0] == "tailscale":
+            return subprocess.CompletedProcess(words, 0, b'{"Self": {"DNSName": "pc.ts.net."}}')
+        verb, code = words[2], 0
+        if verb == "is-active":
+            code = 0 if self.active else 3
+        elif verb == "is-enabled":
+            code = 0 if self.enabled else 1
+        elif verb in ("start", "restart"):
+            self.active = self.starts
+        elif verb == "stop":
+            self.active = False
+        elif verb == "enable":
+            self.enabled = True
+        elif verb == "disable":
+            self.active = self.enabled = False
+        return subprocess.CompletedProcess(words, code, b"")
+
+
+@pytest.fixture
+def pc(monkeypatch, tmp_path, capsys):
+    pc = Pc(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(server_main.shutil, "which", lambda _: "/opt/my tools/donna-server")
+    monkeypatch.setattr(server_main.subprocess, "run", pc.run)
+    monkeypatch.setattr(server_main.time, "sleep", lambda _: None)
+    monkeypatch.setattr(server_main, "answers", lambda _: pc.active or pc.terminal)
+    monkeypatch.setattr(server_main, "_in_use", lambda _: pc.active or pc.terminal or pc.other)
+    monkeypatch.setattr(server_main, "_clef", lambda *_: "ready")
 
-    def run(words, **_):
-        ran.append(words)
-        out = b'{"Self": {"DNSName": "pc.tail.ts.net."}}'
-        return subprocess.CompletedProcess(words, 0, out)
+    def donna_server(*words, code=0):
+        monkeypatch.setattr("sys.argv", ["donna-server", *words])
+        try:
+            server_main.main()
+            found, said = 0, ""
+        except SystemExit as stopped:
+            found = stopped.code if isinstance(stopped.code, int) else 1
+            said = stopped.code if isinstance(stopped.code, str) else ""
+        assert found == code
+        shown = capsys.readouterr()
+        return shown.out + shown.err + said
 
-    monkeypatch.setattr(server_main.subprocess, "run", run)
-    server_main.install(4747)
+    pc.do = donna_server
+    return pc
+
+
+def test_installing(pc):
+    out = pc.do("install")
     unit = server_main.unit_path().read_text()
     assert 'ExecStart="/opt/my tools/donna-server"' in unit
-    assert ["systemctl", "--user", "enable", "donna-server.service"] in ran
-    assert "https://pc.tail.ts.net" in capsys.readouterr().out
-    server_main.uninstall()
+    assert pc.active and pc.enabled and "https://pc.ts.net" in out
+    pc.do("uninstall")
     assert not server_main.unit_path().exists()
+
+
+def test_starting_and_stopping(pc):
+    for word in ("start", "restart", "uninstall"):
+        assert "donna-server install" in pc.do(word, code=1)
+    assert "wasn't running" in pc.do("stop")
+    pc.do("install")
+    assert "already running" in pc.do("start")
+    assert "Donna stopped" in pc.do("stop")
+    assert not pc.active and pc.enabled
+    assert "running at" in pc.do("start") and pc.active
+    assert "again" in pc.do("restart") and pc.active
+
+
+def test_a_start_that_fails_is_reported(pc):
+    pc.do("install")
+    pc.do("stop")
+    pc.starts = False
+    assert "donna-server logs" in pc.do("start", code=1)
+
+
+def test_a_taken_port_is_explained(pc):
+    pc.do("install")
+    assert "donna-server stop" in pc.do(code=1)
+    pc.do("stop")
+    pc.terminal = True
+    for words in ((), ("start",), ("restart",), ("install",), ("stop",)):
+        assert "Ctrl-C there" in pc.do(*words, code=1)
+    pc.terminal, pc.other = False, True
+    for words in ((), ("start",)):
+        assert "Another program" in pc.do(*words, code=1)
+
+
+def test_the_status(pc):
+    out = pc.do("status", code=1)
+    assert "not running" in out and "donna-server install" in out
+    pc.do("install")
+    out = pc.do("status")
+    assert "running in the background" in out and "At login     yes" in out
+    pc.do("stop")
+    pc.terminal = True
+    assert "from a terminal" in pc.do("status")
+
+
+def test_the_logs(pc):
+    pc.do("logs", "-f")
+    assert pc.ran[-1][0] == "journalctl" and pc.ran[-1][-1] == "-f"
+    pc.do("logs")
+    assert "-f" not in pc.ran[-1]
+
+
+def test_unknown_words_and_ports(pc):
+    assert "status" in pc.do("--help")
+    assert "I don't know: strat" in pc.do("strat", code=2)
+    assert "needs a number" in pc.do("--port", "80", code=1)
+
+
+def test_whether_clef_is_ready(monkeypatch):
+    def tags(url, **_):
+        if "off" in url:
+            raise httpx.ConnectError("off")
+        body = {"models": [{"name": "clef-flash:latest"}]}
+        return httpx.Response(200, json=body, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(server_main.httpx, "get", tags)
+    assert server_main._clef("http://on", "clef-flash") == "ready"
+    assert "ollama pull other" in server_main._clef("http://on", "other")
+    assert "can't reach Ollama" in server_main._clef("http://off", "clef-flash")
 
 
 def test_the_clock_is_the_users(client):

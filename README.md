@@ -25,9 +25,16 @@ folder where it is, because Donna reads `.env` from it. Then install
 [donna-cli](https://github.com/annyman/donna-cli#install-on-fedora) to talk to it.
 
 ```
-donna-server uninstall                   # stop running in the background
-systemctl --user restart donna-server    # after a git pull
+donna-server status       # is it running, and can it reach what it needs?
+donna-server stop
+donna-server start
+donna-server restart      # after a git pull
+donna-server logs -f      # watch what it says
+donna-server uninstall    # stop running in the background
 ```
+
+It runs as you, so none of these need sudo. On its own, `donna-server` runs in the terminal, with
+`--port 4750` for another port and `--dev` to show every step. `donna-server --help` lists it all.
 
 It listens at `http://localhost:4747`, on this PC only. To reach it from your own devices, use
 Tailscale Serve, which `install` prints the command for. There is no password: anyone on your tailnet
@@ -66,7 +73,7 @@ Reminders appear on the calendar but don't alert you yet.
 ## When something looks wrong
 
 `donna --dev "..."` shows what each model was asked and answered, and what the scheduler did. The
-server's own errors are in `journalctl --user -u donna-server`.
+server's own errors are in `donna-server logs`.
 
 ## Development
 
