@@ -1,0 +1,15 @@
+# Donna in Docker, in place of `donna-server install`. Run it from this folder, next to your .env.
+services:
+  donna:
+    image: ghcr.io/annyman/donna-server:latest
+    container_name: donna
+    # Linux only. Donna listens on this PC only, and finds Ollama on it.
+    network_mode: host
+    user: "${DONNA_UID:-1000}:${DONNA_GID:-1000}"
+    env_file: .env
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - ~/.local/share/donna:/data:z
+      - ~/.config/donna:/config/donna:z
+    restart: unless-stopped

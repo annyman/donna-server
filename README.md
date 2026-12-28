@@ -45,6 +45,22 @@ can use it, and requests from other websites are refused.
 
 What it can do is in [docs/api.md](docs/api.md).
 
+## Or with Docker
+
+Every push to `main` that passes the tests publishes `ghcr.io/annyman/donna-server`. On Linux, with
+Ollama on the same PC, run this from this folder, next to your `.env`:
+
+```
+donna-server uninstall      # if you installed it before, as both use the same port
+mkdir -p ~/.local/share/donna ~/.config/donna
+docker compose up -d
+```
+
+It uses the same calendar file as before. Update it with `docker compose pull && docker compose up -d`,
+and use `docker compose logs`, `stop` and `restart` in place of the `donna-server` commands. Set `TZ` if
+you aren't in India. For your phone, add your PC's Tailscale name to `.env` as `DONNA_HOSTS`, because
+the container can't find it by itself.
+
 ## Settings
 
 Donna plans between 9 AM and 9 PM every day until you say otherwise. To change that, or the length
