@@ -247,6 +247,9 @@ class Donna:
             first, count = monday + timedelta(days=7), 7
         elif view in WEEKDAYS:
             first = today + timedelta(days=(WEEKDAYS.index(view) - today.weekday()) % 7)
+        self._show(first, count)
+
+    def _show(self, first: date, count: int) -> None:
         last = first + timedelta(days=count - 1)
         state = with_later_repeats(self._load(), first, last, self.now, self.settings)
         self.screen.show_days(state, first, count, self.now, self.settings.on(state))

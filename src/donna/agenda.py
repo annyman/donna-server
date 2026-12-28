@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Protocol
 
 from .calendar import Moved, Outcome
@@ -15,7 +15,22 @@ from .model import (
     Task,
     day_end,
     day_start,
+    minutes_between,
 )
+from .scheduler import round_up
+
+SHORTEST_FREE = 15  # shorter gaps are just the space between tasks
+
+
+def clock(moment: datetime | time) -> str:
+    return f"{moment:%-I:%M %p}"
+
+
+def length(minutes: int) -> str:
+    hours, rest = divmod(minutes, 60)
+    if not hours:
+        return f"{rest} min"
+    return f"{hours}h {rest:02}" if rest else f"{hours}h"
 
 
 def day_name(day: date, today: date) -> str:
@@ -40,6 +55,20 @@ def day_blocks(state: State, day: date) -> list[Block]:
         and b.end > opens
     ]
     return sorted(found, key=lambda b: (b.start, b.end))
+
+
+def free_time(state: State, day: date, now: datetime, settings: Settings):
+    """The gaps in the available hours that are left, from now on."""
+    busy = [(b.start, b.end) for b in day_blocks(state, day)]
+    free = []
+    for start, end in settings.windows(day):
+        cursor = round_up(max(start, now)) if day == now.date() else start
+        for busy_start, busy_end in [*busy, (end, end)]:
+            gap_end = min(busy_start, end)
+            if day >= now.date() and minutes_between(cursor, gap_end) >= SHORTEST_FREE:
+                free.append((cursor, gap_end))
+            cursor = max(cursor, busy_end)
+    return free
 
 
 def _level(task: Task, name: str) -> str:

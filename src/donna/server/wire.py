@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
 
-from ..agenda import day_blocks, without_slot
+from ..agenda import day_blocks, free_time, without_slot
 from ..config import Settings
 from ..decide import Guess, Traits
 from ..extract import MAX_DURATION, Item
 from ..model import HIGH, LOW, MEDIUM, Block, State, Task, minutes_between
+from ..typed import DAYS
+from .pick import start_of
 
 # When a task happens. Editing anything else leaves its times alone.
 TIMING = ("fixed", "date", "time", "after", "before")
@@ -32,6 +34,18 @@ BLANK = {
     "guesses": [],  # "priority" and "load", if clef-flash wasn't sure
 }
 _GUESSED = {"priority": "priority", "load": "demand"}
+
+
+def type_of(form: dict) -> str:
+    if form["kind"] == "reminder":
+        return "reminder"
+    return "fixed" if form["fixed"] else "pre-emptive"
+
+
+def repeats(days: list[int]) -> str:
+    if not days:
+        return ""
+    return "every day" if len(days) == 7 else "every " + ", ".join(DAYS[d].title() for d in days)
 
 
 class BadRequest(Exception):
@@ -196,9 +210,12 @@ def task_form(state: State, task: Task) -> dict:
 
 
 def task_view(state: State, task: Task) -> dict:
+    form = task_form(state, task)
     return {
-        **task_form(state, task),
+        **form,
         "id": task.id,
+        "type": type_of(form),
+        "repeats": repeats(form["repeat"]),
         "series": task.series_id,
         "status": task.status,
         "minutes_left": max(state.remaining(task), 0) if task.kind == "task" else None,
@@ -206,7 +223,27 @@ def task_view(state: State, task: Task) -> dict:
     }
 
 
-def block_view(state: State, block: Block, now: datetime) -> dict:
+def task_detail(state: State, task: Task, now: datetime) -> dict:
+    """A task with all the times it has or had, and the one that counts now."""
+    return {
+        **task_view(state, task),
+        "start": moment(start_of(state, task, now)),
+        "times": [
+            {"start": moment(b.start), "end": moment(b.end), "state": b.state}
+            for b in state.blocks_of(task.id)
+        ],
+    }
+
+
+def _rounds(block: Block, size: int) -> list[int] | None:
+    """The minutes of each round, if it has short breaks inside."""
+    if block.work is None:
+        return None
+    count, rest = divmod(block.work, size)
+    return [size] * count + [rest] * bool(rest)
+
+
+def block_view(state: State, block: Block, now: datetime, settings: Settings) -> dict:
     task = state.tasks[block.task_id]
     parts = [b for b in state.blocks_of(task.id) if b.state != "missed"]
     return {
@@ -214,7 +251,7 @@ def block_view(state: State, block: Block, now: datetime) -> dict:
         "end": moment(block.end),
         "when": "past" if block.end <= now else "now" if block.start <= now else "next",
         "work": block.effort,
-        "rounds": block.work is not None,  # it has short breaks inside
+        "rounds": _rounds(block, settings.round_minutes),
         "part": parts.index(block) + 1,
         "parts": len(parts),
         "task": task_view(state, task),
@@ -222,7 +259,7 @@ def block_view(state: State, block: Block, now: datetime) -> dict:
 
 
 def day_view(state: State, day: date, now: datetime, settings: Settings) -> dict:
-    """One day in order. Free time is left for the client to see from the gaps."""
+    """One day, with everything in order."""
     opens = datetime.combine(day, time())
     reminders = [
         task_view(state, task)
@@ -234,12 +271,13 @@ def day_view(state: State, day: date, now: datetime, settings: Settings) -> dict
     return {
         "date": day.isoformat(),
         "hours": [[moment(start), moment(end)] for start, end in settings.windows(day)],
-        "blocks": [block_view(state, block, now) for block in day_blocks(state, day)],
+        "blocks": [block_view(state, b, now, settings) for b in day_blocks(state, day)],
+        "free": [[moment(a), moment(b)] for a, b in free_time(state, day, now, settings)],
         "reminders": sorted(reminders, key=lambda r: r["time"]),
     }
 
 
-def now_view(state: State, now: datetime) -> dict:
+def now_view(state: State, now: datetime, settings: Settings) -> dict:
     """What is on at this moment, and what follows it."""
     ahead = sorted(
         (
@@ -255,21 +293,16 @@ def now_view(state: State, now: datetime) -> dict:
     following = next((b for b in ahead if b.start > now), None)
     view = {"now": moment(now), "current": None, "next": None}
     if current:
-        view["current"] = block_view(state, current, now)
+        view["current"] = block_view(state, current, now, settings)
         view["current"]["minutes_left"] = minutes_between(now, current.end)
     if following:
-        view["next"] = block_view(state, following, now)
+        view["next"] = block_view(state, following, now, settings)
     return view
-
-
-def rounds_view(settings: Settings) -> dict:
-    return {"work": settings.round_minutes, "rest": settings.rest_minutes}
 
 
 def plan_view(state: State, first: date, count: int, now: datetime, settings: Settings) -> dict:
     return {
-        **now_view(state, now),
+        **now_view(state, now, settings),
         "days": [day_view(state, first + timedelta(days=n), now, settings) for n in range(count)],
         "no_slot": [task_view(state, task) for task in without_slot(state, first, count)],
-        "rounds": rounds_view(settings),
     }

@@ -760,3 +760,220 @@ def test_whether_clef_is_ready(monkeypatch):
 
 def test_the_clock_is_the_users(client):
     assert client.plan()["now"] == datetime.isoformat(client.rig.now, timespec="minutes")
+
+
+# Typed by hand
+
+
+def form(client, status=200, **body):
+    return client.post("form", body, status)
+
+
+def texts(reply):
+    return {line["name"]: line["text"] for line in reply["lines"] if line["text"]}
+
+
+def test_a_form_is_filled_in_line_by_line(client):
+    reply = form(client)
+    assert reply["missing"] == {"name": "title", "text": "What is it?"}
+    reply = form(client, form=reply["form"], fields={"title": "Physics"})
+    assert reply["missing"]["name"] == "length" and reply["summary"] == []
+    typed = {
+        "length": "3h",
+        "time": "2pm",
+        "after": "1pm",
+        "before": "20:00",
+        "priority": "high",
+        "load": "l",
+        "parts": "1h",
+        "deadline": "wed 6pm",
+        "day": "tomorrow",
+    }
+    reply = form(client, form=reply["form"], fields=typed)
+    assert reply["missing"] is None and reply["problems"] == {}
+    assert texts(reply) == {
+        "title": "Physics",
+        "type": "Pre-emptive",
+        "length": "3h",
+        "day": "Tomorrow, Tue 29 Dec",
+        "time": "2:00 PM",
+        "after": "1:00 PM",
+        "before": "8:00 PM",
+        "priority": "High",
+        "load": "Low",
+        "parts": "Can be split, at most 1h at a time",
+        "deadline": "Wednesday 30 Dec, 6:00 PM",
+    }
+    assert reply["summary"][0].startswith("Goes to Tomorrow, Tue 29 Dec, 2:00 PM")
+    assert client.plan()["undo"] is None  # nothing was saved
+    client.do("add", tasks=[reply["form"]])
+
+
+def test_lines_that_cannot_be_read_leave_the_form_alone(client):
+    reply = form(client, fields={"title": "Read", "length": "ages", "time": "6"})
+    assert set(reply["problems"]) == {"length", "time"}
+    assert reply["form"]["title"] == "Read" and reply["form"]["minutes"] is None
+    form(client, 400, fields={"colour": "red"})
+    form(client, 400, fields={"title": 3})
+    form(client, 400, id=99)
+
+
+def test_a_form_can_be_an_existing_task(client):
+    task_id = client.add("Read")
+    reply = form(client, id=task_id)
+    assert reply["form"]["title"] == "Read" and reply["summary"] == []
+    reply = form(client, id=task_id, form=reply["form"], fields={"length": "2h"})
+    assert reply["summary"] == ["Goes to Today, Mon 28 Dec, 9:00 AM - 11:25 AM"]
+    client.do("edit", id=task_id, set=reply["form"])
+    assert client.times() == ["Read 09:00-11:25"]
+
+
+def test_a_whole_form_keeps_the_other_guesses(client):
+    client.rig.clef = {"intent": "add", "priority": (2, 0.3), "demand": (2, 0.3)}
+    client.rig.items = [{"title": "read", "duration_minutes": 60}]
+    (task_id,) = client.do("say", sentence="read for an hour")["tasks"]
+    guesses = client.http.get(f"/api/tasks/{task_id}").json()["guesses"]
+    assert guesses
+    edited = form(client, id=task_id, fields={"length": "2h"})["form"]
+    client.do("edit", id=task_id, set=edited)
+    assert client.http.get(f"/api/tasks/{task_id}").json()["guesses"] == guesses
+    client.do("edit", id=task_id, set={g: 2 for g in guesses})
+    assert client.http.get(f"/api/tasks/{task_id}").json()["guesses"] == []
+
+
+def test_a_reminder_in_a_form(client):
+    reply = form(client, fields={"title": "Call mum", "type": "reminder"})
+    assert reply["missing"]["name"] == "time"
+    reply = form(client, form=reply["form"], fields={"time": "5pm"})
+    assert reply["summary"] == ["Goes to Today, Mon 28 Dec, 5:00 PM"]
+
+
+def test_adding_and_editing_with_typed_lines(client):
+    client.do("add", fields={"title": "Gym", "length": "1h", "at": "6pm"})
+    assert client.times() == ["Gym 18:00-19:00"]
+    client.do("edit", task="gym", fields={"length": "30m"})
+    assert client.times() == ["Gym 18:00-18:30"]
+    reply = client.do("edit", task="gym", fields={"length": "30m"})
+    assert reply["messages"][0]["text"] == "That's how it is already." and not reply["changed"]
+    for fields in ({"length": "1h"}, {"title": "x", "at": "6"}, {"title": "x", "type": "fixed"}):
+        client.do("add", "failed", fields=fields)
+    client.do("add", "failed", fields={"title": "x", "length": "1h", "at": "6pm", "around": "7pm"})
+    reply = client.do("add", "question", fields={"title": "Draw"})
+    client.answer(reply, "45 min")
+    assert client.times() == ["Draw 09:00-09:55", "Gym 18:00-18:30"]
+
+
+def test_changing_tasks_with_a_phrase(client):
+    task_id = client.add("Read")
+    client.do("move", phrase="read 3pm")
+    assert client.times() == ["Read 15:00-16:10"]
+    client.do("move", phrase="read to tomorrow")
+    assert client.times(1) == ["Read 15:00-16:10"]
+    client.do("move", phrase=f"{task_id} wed 7pm")
+    assert client.times(2) == ["Read 19:00-20:10"]
+    client.do("more", phrase="read 30m")
+    client.do("more", phrase="30m read")
+    assert client.plan(days=3)["days"][2]["blocks"][0]["task"]["minutes"] == 120
+    client.do("break", phrase="tea 20m")
+    assert client.times() == ["tea 09:00-09:20"]
+    client.do("undo")
+    client.do("break", phrase="15m")
+    assert client.times() == ["Break 09:00-09:15"]
+
+
+def test_moving_to_a_day_keeps_a_task_without_a_time_free(client):
+    client.add("Read")
+    client.do("move", phrase="read tomorrow")
+    task = client.plan(days=2)["days"][1]["blocks"][0]["task"]
+    assert task["time"] is None and task["date"] == "2026-12-29"
+    client.do("move", phrase="read 12am")
+    assert client.http.get("/api/tasks").json()["tasks"][0]["time"] == "00:00"
+
+
+def test_what_is_not_clear_is_read_as_a_sentence(client):
+    client.add("Read")
+    client.do("move", "failed", phrase="read to 7")
+    client.do("done", "failed", task="reading my mail")
+    client.rig.clef = {"intent": "view", "view": "today"}
+    reply = client.do("move", phrase="read to 7", otherwise="move read to 7")
+    assert reply["days"] and not reply["changed"]
+    assert client.do("show", task="me today", otherwise="show me today")["days"]
+    # An id that isn't there is a mistake, not a sentence.
+    client.do("done", "failed", task="99", otherwise="done 99")
+
+
+def test_the_current_task_needs_no_name(client):
+    client.do("done", "failed", task="")
+    client.add("Read", split=False)
+    client.rig.now += timedelta(minutes=30)
+    client.do("missed", task="", left="45m")
+    client.do("done", task="")
+    client.do("done", "failed", task="")
+
+
+def test_two_tasks_with_one_name(client):
+    for at in ("13:00", "15:00"):
+        client.add("Call", 30, fixed=True, time=at)
+    reply = client.do("cancel", "question", task="call")
+    assert reply["question"]["options"][1] == "Call (Today, Mon 28 Dec, 3:00 PM)"
+    client.answer(reply, 1)
+    assert client.times() == ["Call 13:00-13:30"]
+    client.add("Call", 30, fixed=True, time="15:00")
+    client.answer(client.do("cancel", "question", task="call"), None, "failed")
+
+
+def test_a_routine_is_listed_and_meant_once(client):
+    client.add("Gym", fixed=True, time="18:00", repeat=[0, 1, 2, 3, 4, 5, 6])
+    (task,) = client.http.get("/api/tasks").json()["tasks"]
+    assert task["repeats"] == "every day" and task["start"] == "2026-12-28T18:00"
+    assert len(client.http.get("/api/tasks?every=1").json()["tasks"]) > 20
+    client.do("cancel", task="gym")
+    assert client.times() == [] and client.times(1) == ["Gym 18:00-19:00"]
+
+
+def test_showing_days_and_tasks(client):
+    client.add("Read", date="2027-01-01")
+    assert [d["date"] for d in client.do("plan", day="fri")["days"]] == ["2027-01-01"]
+    days = client.do("plan", week=True)["days"]
+    assert len(days) == 7 and days[0]["date"] == "2026-12-28"
+    client.do("plan", "failed", day="my day")
+    task = client.do("show", task="read")["task"]
+    assert texts(task)["day"] == "Friday 1 Jan" and len(task["times"]) == 1
+
+
+def test_free_time_and_rounds_come_with_the_day(client):
+    client.add("Read", 50)
+    client.rig.now += timedelta(minutes=2)
+    (day,) = client.plan()["days"]
+    assert day["free"] == [["2026-12-28T10:00", "2026-12-28T21:00"]]
+    assert day["blocks"][0]["rounds"] == [20, 20, 10]
+    assert client.plan(**{"from": "2026-12-27"})["days"][0]["free"] == []
+
+
+def test_saved_sentences_follow_one_by_one(client):
+    client.rig.clef = None
+    for sentence in ("read for an hour", "draw for an hour"):
+        client.do("say", "failed", sentence=sentence)
+    reply = client.do("say", sentence="today")
+    assert reply["next"] == {"action": "waiting", "id": 1}
+    reply = client.do(status="failed", **reply["next"])
+    assert reply["next"] is None
+    said = [message["text"] for message in reply["messages"]]
+    assert said[0] == "Saved Mon 9:00 AM: read for an hour"
+    assert said[-1] == "2 saved sentences still waiting."
+    client.rig.clef = {"intent": "add"}
+    client.rig.items = [{"title": "read", "duration_minutes": 60}]
+    reply = client.do("waiting")
+    assert reply["next"] == {"action": "waiting", "id": 2}
+    assert client.do(**reply["next"])["next"] is None
+    client.do("waiting", "failed")
+    client.do("forget", "failed", id=2)
+
+
+def test_nothing_is_said_twice_when_a_question_is_answered(client):
+    client.rig.clef = {"intent": ("add", 0.4)}
+    client.rig.items = [{"title": "draw"}]
+    reply = client.do("say", "question", sentence="draw")
+    assert "I took that as: add?" in [m["text"] for m in reply["messages"]]
+    reply = client.answer(reply, "1h")
+    assert "I took that as: add?" not in [m["text"] for m in reply["messages"]]

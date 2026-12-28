@@ -149,7 +149,8 @@ def create_app(desk: Desk, hosts: set[str] = frozenset(), site: Path | None = No
         return JSONResponse(await run_in_threadpool(desk.current))
 
     async def tasks(request: Request) -> Response:
-        return JSONResponse(await run_in_threadpool(desk.tasks))
+        every = request.query_params.get("every") in ("1", "true")
+        return JSONResponse(await run_in_threadpool(desk.tasks, every))
 
     async def task(request: Request) -> Response:
         found = await run_in_threadpool(desk.task, request.path_params["id"])
@@ -210,6 +211,7 @@ def create_app(desk: Desk, hosts: set[str] = frozenset(), site: Path | None = No
         Route("/api/do", post(desk.do), methods=["POST"]),
         Route("/api/preview", post(desk.preview), methods=["POST"]),
         Route("/api/answer", post(desk.answer), methods=["POST"]),
+        Route("/api/form", post(desk.form), methods=["POST"]),
         Route("/api/stop", post(desk.stop), methods=["POST"]),
         Route("/api/hear", hear, methods=["POST"]),
     ]

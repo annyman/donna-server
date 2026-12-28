@@ -8,11 +8,12 @@ Everything is JSON at `http://localhost:4747/api`. Times are the PC's own, witho
 |---|---|
 | `GET /plan?from=2026-12-28&days=7` | The days, what is on now and next, tasks without a slot, what undo would take back, and sentences waiting for a model |
 | `GET /now` | Only what is on now and next, for widgets |
-| `GET /tasks` | Every task still to be done, and those of the last day, each with its `times` and `start` |
+| `GET /tasks` | What is still to be done or was on in the last day, each with its `times` and `start`. A routine is there once, unless you add `?every=1` |
 | `GET /tasks/3` | One task |
 | `GET /events` | A stream of server-sent `plan` events, one for each change. Fetch the plan again on each |
 | `POST /do` | Make a change |
 | `POST /answer` | Answer the question a change stopped at |
+| `POST /form` | A task as lines to type into, read and checked as you go |
 | `POST /preview` | See the plan after a change, without making it |
 | `POST /stop` | Give up on a change that is still being worked out |
 | `POST /hear` | A recording in, `{"text": "..."}` out. Send the sound itself, as `audio/webm` or similar |
@@ -26,7 +27,7 @@ Everything is JSON at `http://localhost:4747/api`. Times are the PC's own, witho
 | `say` | `sentence`: anything you could type after `donna` |
 | `read` | `sentence`: the same, but new tasks come back as `understood`, to correct and then `add` |
 | `add` | `tasks`: a list of tasks, as below. One change, however many |
-| `edit` | `id`, `set`: only the values to change, null to take one away. `every`: true for all repeats |
+| `edit` | `id` or `task`, `set`: only the values to change, null to take one away. `every`: true for all repeats |
 | `move` | `id`, `to`: a new start. A fixed task stays fixed, any other takes it as a wish |
 | `pin`, `unpin` | `id`: make it fixed where it is, or pre-emptive |
 | `cancel` | `id`, `every` |
@@ -35,12 +36,25 @@ Everything is JSON at `http://localhost:4747/api`. Times are the PC's own, witho
 | `more` | `id`, `minutes` |
 | `break` | `title` and `minutes`, both optional. Without `minutes` it lasts until `back` |
 | `back`, `undo` | |
-| `waiting`, `forget` | `id` of a waiting sentence: try it again, or drop it |
+| `waiting`, `forget` | `id` of a waiting sentence: try it again, or drop it. `waiting` alone takes the first |
+| `plan` | `day` as typed, `days`, and `week`: true for the whole week around it |
+| `show` | `id` or `task`. The reply has all about it in `task` |
+
+A client passes on what the user typed, and never has to read it:
+
+- **`task`** instead of `id`: a name, part of one, or an id as text. Empty means the task that is on now. If
+  several fit, the reply is a question.
+- **`fields`** instead of `tasks` or `set`: lines as typed, such as `{"title": "Gym", "length": "1h", "at": "6pm"}`.
+  They are those of `/form`, and also `at` (a fixed start), `around` (a wished one) and `max_part`.
+- **`phrase`** for `move`, `more` and `break`: such as `gym fri 6pm`, `30m drawing` or `tea 20m`.
+- **`left`** for `missed`: such as `30m`.
+- **`otherwise`**: a sentence to read instead if any of these isn't clear.
 
 The reply has a `status`:
 
 - **done**: `messages` to show (each a `text`, and `detail` if it belongs under the one before), `tasks` it was about (ids), `days` that changed, and `changed`, which
   is false if it only looked something up. `others_moved` means that other tasks have new times.
+  Send whatever is in `next` as well, if it isn't null: that is how saved sentences get done.
 - **failed**: `messages` say why. Nothing was changed.
 - **question**: nothing has changed yet. Show `question.text`, with `question.options` as buttons or,
   if that is null, a text field. Then send `/answer` its `id` and an `answer`: the option's position
@@ -52,8 +66,25 @@ A sentence can take a while. To be able to stop it, send a `request` name of you
 only `undo` can help. Add `"dev": true` to get the steps that were taken as `log`.
 
 `POST /preview` takes `{"change": {...}, "from": date, "days": 1}` with any action from `add` to `more`
-except `missed`. It gives the plan as it would be, `landed` (where the task goes) and `moved` (what
-else changes).
+except `missed`. It gives the plan as it would be, `landed` (where the task goes), `moved` (what else
+changes), and `summary`, which says the same in a few lines.
+
+## Days
+
+Each day has its `hours`, `blocks`, `reminders` and `free` time, all in order. A block says if it is
+`past`, `now` or `next`, which `part` of how many it is, and the minutes of each of its `rounds`, or null
+if it has no breaks.
+
+## Forms
+
+`POST /form` takes the `form` so far (nothing for a new task), an `id` and `every` if it is for a task
+there already, and `fields` that were typed since. Nothing is saved. It returns:
+
+- `form`: to send back next time, or to save as one of the `tasks` of `add` or the `set` of `edit`.
+- `lines`: each with a `name`, the `text` to show, and a `hint` about what can be typed.
+- `problems`: by line, why it couldn't be read. Such a line keeps its old value.
+- `missing`: the `name` of the next line that has to be filled in and a `text` to ask for it, or null.
+- `summary`: where the task would go and what would move.
 
 ## A task
 
@@ -72,4 +103,5 @@ Only `title` is needed, and Donna asks for `minutes` if they're missing. The res
 - `priority` and `load` go from 1 to 3. `repeat` lists days, with Monday as 0.
 - `guesses` names what clef-flash wasn't sure of: `priority`, `load`.
 
-Tasks in a plan also have `id`, `series`, `status`, `minutes_left` and `open` (a break until you're back).
+Tasks in a plan also have `id`, `series`, `status`, `minutes_left`, `open` (a break until you're back),
+`type` (`fixed`, `pre-emptive` or `reminder`) and `repeats` (such as `every Mon, Wed`).

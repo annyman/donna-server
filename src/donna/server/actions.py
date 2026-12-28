@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from ..agenda import without_slot
 from ..app import Donna
@@ -13,10 +14,16 @@ from ..config import Settings
 from ..decide import ClefError, TooLong
 from ..extract import CloudError, Unreadable
 from ..model import State, Task
+from ..typed import Unclear, read_day, read_length, read_when
 from . import wire
-from .wire import BadRequest
+from .form import lines_of, read_strictly
+from .pick import find, start_of
+from .wire import BLANK, BadRequest
 
 log = logging.getLogger(__name__)
+
+
+MAX_DAYS = 42
 
 
 class NeedAnswer(Exception):
@@ -59,11 +66,12 @@ class Collected:
     def __init__(self):
         self.messages = []
         self.days = []
-        self.rounds = None  # how long one is, once there are days to show
         self.no_slot = []
         self.about = []  # ids of the tasks the change was about
         self.understood = None
         self.others_moved = False
+        self.shown = None  # the one task that was asked about
+        self.next = None  # what the client should send after this
 
     def say(self, text: str, detail: bool = False) -> None:
         self.messages.append({"text": text, "detail": detail})
@@ -79,12 +87,10 @@ class Collected:
 
     def show_day(self, state: State, day: date, now: datetime, settings: Settings) -> None:
         self.days.append(wire.day_view(state, day, now, settings))
-        self.rounds = wire.rounds_view(settings)
 
     def show_days(self, state: State, first: date, count: int, now: datetime, settings: Settings):
         view = wire.plan_view(state, first, count, now, settings)
         self.days += view["days"]
-        self.rounds = view["rounds"]
         self.no_slot = [wire.task_view(state, t) for t in without_slot(state, first, count)]
 
 
@@ -100,7 +106,13 @@ class Actions(Donna):
         if method is None:
             raise BadRequest(f"unknown action: {name!r}")
         try:
-            return method(body, typed_at) is not False
+            try:
+                return method(body, typed_at) is not False
+            except Unclear:
+                if not isinstance(body.get("otherwise"), str):
+                    raise
+                log.debug("not clear enough, so reading it as a sentence", exc_info=True)
+                return self._do_say({"sentence": body["otherwise"]}, typed_at)
         except (Problem, Unreadable, TooLong, CloudError, ClefError) as problem:
             log.debug("couldn't %s", name, exc_info=True)
             self.screen.say(str(problem))
@@ -109,7 +121,12 @@ class Actions(Donna):
     # In words
 
     def _do_say(self, body: dict, typed_at: datetime) -> bool:
-        return self.run(_text(body, "sentence"), typed_at)
+        before = {item[0] for item in self.store.inbox()}
+        ok = self.run(_text(body, "sentence"), typed_at)
+        waiting = [item[0] for item in self.store.inbox()]
+        if waiting and set(waiting) <= before and not self.hold:  # so the models seem to work
+            self.screen.next = {"action": "waiting", "id": waiting[0]}
+        return ok
 
     def _do_read(self, body: dict, typed_at: datetime) -> bool:
         """Like `say`, but new tasks are only shown, for the user to correct and add."""
@@ -119,18 +136,33 @@ class Actions(Donna):
     def _do_waiting(self, body: dict, typed_at: datetime) -> bool:
         """Try a sentence again that was saved when a model couldn't be reached."""
         saved = {item[0]: item for item in self.store.inbox()}
-        if _number(body, "id") not in saved:
+        if not saved:
+            raise Problem("Nothing is waiting.")
+        item_id = next(iter(saved)) if body.get("id") is None else _number(body, "id")
+        if item_id not in saved:
             raise Problem("That sentence isn't waiting any more.")
-        item_id, typed_at, sentence = saved[body["id"]]
+        _, typed_at, sentence = saved[item_id]
+        self.screen.say(f"Saved {typed_at:%a %-I:%M %p}: {sentence}")
         ok, still_waiting = self._attempt(sentence, typed_at)
-        if not still_waiting:
-            for other, at, text in saved.values():  # the same thing twice in a day is one request
-                if (at.date(), text.casefold()) == (typed_at.date(), sentence.casefold()):
-                    self.store.remove_from_inbox(other)
+        if still_waiting:
+            count = len(saved)
+            self.screen.say(f"{count} saved sentence{'s' * (count > 1)} still waiting.")
+            return False
+        for other, at, text in saved.values():  # the same thing twice in a day is one request
+            if (at.date(), text.casefold()) == (typed_at.date(), sentence.casefold()):
+                self.store.remove_from_inbox(other)
+        if not ok:
+            self.screen.say("I won't try that one again, so type it afresh if you need it.")
+        if left := self.store.inbox():
+            self.screen.next = {"action": "waiting", "id": left[0][0]}
         return ok
 
     def _do_forget(self, body: dict, typed_at: datetime) -> None:
-        self.store.remove_from_inbox(_number(body, "id"))
+        item_id = _number(body, "id")
+        if item_id not in {item[0] for item in self.store.inbox()}:
+            raise Problem("That sentence isn't waiting any more.")
+        self.store.remove_from_inbox(item_id)
+        self.screen.say("Dropped it.")
 
     def _add(self, sentence: str, typed_at: datetime) -> None:
         if not self.hold:
@@ -144,6 +176,8 @@ class Actions(Donna):
 
     def _do_add(self, body: dict, typed_at: datetime) -> None:
         forms = body.get("tasks")
+        if "fields" in body:
+            forms = [read_strictly(BLANK, body["fields"], self.now.date())]
         if not isinstance(forms, list) or not forms:
             raise BadRequest("tasks should be a list of tasks")
         read = [wire.read_task(form) for form in forms]
@@ -161,17 +195,22 @@ class Actions(Donna):
     def _do_edit(self, body: dict, typed_at: datetime) -> bool:
         """Give a task new values. What isn't sent stays, and null takes a value away."""
         calendar = self._calendar()
-        task = self._task(calendar.state, body)
+        if (task := self._task(calendar.state, body)) is None:
+            return self._unchanged()
+        current = wire.task_form(calendar.state, task)
         given = body.get("set")
+        if "fields" in body:
+            given = read_strictly(current, body["fields"], self.now.date())
         if not isinstance(given, dict) or not given:
             raise BadRequest("set should hold the new values")
-        current = wire.task_form(calendar.state, task)
         form = {**current, **given}
         item, traits, _ = wire.read_task(form)
-        # Said by the user now, so no longer a guess.
-        form["guesses"] = [
-            n for n in current["guesses"] if form[n] == current[n] and n not in given
-        ]
+        # What the user says is no longer a guess. A whole form tells which ones are left.
+        left = given.get("guesses", [n for n in current["guesses"] if n not in given])
+        form["guesses"] = [n for n in current["guesses"] if n in left and form[n] == current[n]]
+        if form == current:
+            self.screen.say("That's how it is already.")
+            return True
         every = bool(body.get("every")) and task.series_id is not None
         retimed = any(form[name] != current[name] for name in wire.TIMING)
         if task.series_id and not every:
@@ -214,22 +253,50 @@ class Actions(Donna):
 
     # By button
 
-    def _task(self, state: State, body: dict) -> Task:
+    def _task(self, state: State, body: dict, started: bool = False) -> Task | None:
+        """The task with this `id`, or the one that `task` names. None if they won't choose."""
+        if isinstance(body.get("task"), str):
+            return find(state, self.now, body["task"], self.asker.choose, started)
         task = state.tasks.get(_number(body, "id"))
         if task is None or task.kind == "break":
             raise Problem("That task isn't on the calendar any more.")
         return task
 
+    def _unchanged(self) -> bool:
+        self.screen.say("Nothing was changed.")
+        return False
+
+    def _split(self, body: dict, read: Callable, first: bool = False) -> tuple[dict, object]:
+        """A `phrase` as the task it starts with and what `read` makes of the rest.
+
+        With `first`, what can be read may also come first, as in "30m drawing".
+        """
+        words = _text(body, "phrase").split()
+        if len(words) > 1 and words[0].lstrip("#").isdecimal() and not first:
+            return {"task": words[0]}, read(" ".join(words[1:]))  # an id, not part of a time
+        cuts = [(words[:n], words[n:]) for n in range(len(words))]
+        if first:
+            cuts += [(words[n:], words[:n]) for n in range(len(words) - 1, 0, -1)]
+        for name, rest in cuts:
+            try:
+                return {"task": " ".join(name)}, read(" ".join(rest))
+            except Unclear as problem:
+                last = problem
+        raise last
+
     def _on(self, body: dict, verb: str, label: str, do) -> bool:
         """Do something to one task."""
         calendar = self._calendar()
-        task = self._task(calendar.state, body)
+        if (task := self._task(calendar.state, body)) is None:
+            return self._unchanged()
         title = task.title
         outcome = do(calendar, task)
         return self._finish(verb, outcome, f"{label} {title}")
 
     def _do_move(self, body: dict, typed_at: datetime) -> bool:
-        """Drag a task to another time. A fixed one stays fixed, and the rest stay movable."""
+        """Give a task another time. A fixed one stays fixed, and the rest stay movable."""
+        if "phrase" in body:
+            return self._move_by_phrase(body, typed_at)
         to = wire.checked(body, "to", wire.read_moment, "a time such as 2026-12-31T13:30")
         if to is None:
             raise BadRequest("to should be a time such as 2026-12-31T13:30")
@@ -239,6 +306,23 @@ class Actions(Donna):
             return calendar.change(task.id, Change(day=to.date(), start=to.time(), movable=movable))
 
         return self._on(body, "Moved", "Move", move)
+
+    def _move_by_phrase(self, body: dict, typed_at: datetime) -> bool:
+        """Such as "gym fri 6pm", with a day, a time, or both."""
+        today = self.now.date()
+        named, (day, at) = self._split(body, lambda text: read_when(text, today))
+        state = self._load()
+        if (task := self._task(state, named)) is None:
+            return self._unchanged()
+        usual = task.fixed_start or task.wanted
+        if at is None and usual:
+            at = usual.time()
+        if at is None:  # any time that day will do
+            return self._do_edit({"id": task.id, "set": {"date": day.isoformat()}}, typed_at)
+        start = start_of(state, task, self.now)
+        day = day or (start.date() if start else today)
+        to = wire.moment(datetime.combine(day, at))
+        return self._do_move({"id": task.id, "to": to}, typed_at)
 
     def _do_pin(self, body: dict, typed_at: datetime) -> bool:
         return self._on(body, "Fixed", "Fix", lambda c, task: c.pin(task.id))
@@ -255,7 +339,8 @@ class Actions(Donna):
         if not body.get("every"):
             return self._on(body, "Cancelled", "Cancel", lambda c, task: c.cancel(task.id))
         calendar = self._calendar()
-        task = self._task(calendar.state, body)
+        if (task := self._task(calendar.state, body)) is None:
+            return self._unchanged()
         if not task.series_id:
             raise Problem(f"{task.title} doesn't repeat.")
         outcome = calendar.cancel_series(task.series_id)
@@ -267,15 +352,24 @@ class Actions(Donna):
 
     def _do_missed(self, body: dict, typed_at: datetime) -> bool:
         left = wire.checked(body, "minutes_left", wire.whole(0, 6000), "a number of minutes")
+        if "left" in body:
+            left = _strictly(read_length, _text(body, "left"))
         calendar = self._calendar()
-        task = self._task(calendar.state, body)
+        if (task := self._task(calendar.state, body, started=True)) is None:
+            return self._unchanged()
         return self._finish_missed(calendar.missed(task.id, remaining=left), f"Missed {task.title}")
 
     def _do_more(self, body: dict, typed_at: datetime) -> bool:
+        if "phrase" in body:
+            named, minutes = self._split(body, read_length, first=True)
+            body = {**named, "minutes": minutes}
         change = Change(extra=_number(body, "minutes", 1, 600))
         return self._on(body, "Extended", "More time for", lambda c, t: c.change(t.id, change))
 
     def _do_break(self, body: dict, typed_at: datetime) -> bool:
+        if "phrase" in body:
+            named, minutes = self._split(body, read_length, first=True)
+            body = {"title": named["task"], "minutes": minutes}
         minutes = wire.checked(body, "minutes", wire.whole(1, 600), "a number of minutes")
         title = str(body.get("title") or "Break")[:60]
         outcome = self._calendar().pause(title, minutes)
@@ -290,6 +384,36 @@ class Actions(Donna):
 
     def _do_undo(self, body: dict, typed_at: datetime) -> None:
         self._undo()
+
+    # Looking
+
+    def _do_plan(self, body: dict, typed_at: datetime) -> None:
+        """Show some days, or the whole `week` around the day."""
+        today = self.now.date()
+        first = read_day(body["day"], today) if body.get("day") else today
+        count = wire.checked(body, "days", wire.whole(1, MAX_DAYS), f"from 1 to {MAX_DAYS}")
+        if body.get("week"):
+            first, count = first - timedelta(days=first.weekday()), count or 7
+        self._show(first, count or 1)
+
+    def _do_show(self, body: dict, typed_at: datetime) -> bool:
+        """Everything there is to know about one task."""
+        state = self._load()
+        if (task := self._task(state, body)) is None:
+            return False
+        self.screen.shown = {
+            **wire.task_detail(state, task, self.now),
+            "lines": lines_of(wire.task_form(state, task), self.now.date()),
+        }
+        return True
+
+
+def _strictly(read: Callable, text: str):
+    """Read something that stands on its own, so there's no sentence it could be part of."""
+    try:
+        return read(text)
+    except Unclear as problem:
+        raise Problem(str(problem)) from None
 
 
 def _text(body: dict, name: str) -> str:

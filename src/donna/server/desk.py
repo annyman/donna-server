@@ -7,31 +7,34 @@ import copy
 import logging
 import secrets
 import threading
+from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import httpx
 
+from ..agenda import day_name, span
 from ..calendar import with_later_repeats
 from ..config import ConfigError, Credentials, Settings, database_path
 from ..config import load_credentials as read_credentials
 from ..config import load_settings as read_settings
 from ..decide import Clef
 from ..extract import CloudError, Extractor, _reason
-from ..model import State
+from ..model import Block, State, Task
 from ..store import ConflictError, Store
 from . import wire
-from .actions import Actions, Answers, Collected, NeedAnswer
-from .wire import BadRequest
+from .actions import MAX_DAYS, Actions, Answers, Collected, NeedAnswer
+from .form import lines_of, missing, read_fields
+from .pick import listed, place
+from .wire import BLANK, BadRequest
 
 log = logging.getLogger(__name__)
 
 KEEP_QUESTIONS = timedelta(minutes=30)
 MAX_QUESTIONS = 200
 TRIES = 4
-MAX_DAYS = 42
-LATELY = timedelta(days=1)
+MOST_LINES = 4
 
 
 class Remembering:
@@ -120,6 +123,7 @@ class Pending:
         self.answers: list[tuple[str, object]] = []
         self.question: NeedAnswer | None = None
         self.known: dict = {}
+        self.shown: Counter = Counter()  # messages that the client has already
         self.lock = threading.Lock()
         self.stopped = self.saved = False
 
@@ -248,7 +252,7 @@ class Desk:
                 return self._reply("failed", screen, [str(error)])
             finally:
                 store.db.close()
-            reply = self._reply("done" if ok else "failed", screen, asker.said)
+            reply = self._reply("done" if ok else "failed", screen, asker.said, change)
             reply["changed"] = changed
             return reply
         return self._reply("failed", Collected(), ["The calendar is busy. Try that again."])
@@ -280,16 +284,17 @@ class Desk:
             "status": status,  # done | question | failed
             "changed": False,
             "now": wire.moment(self.now),
-            "messages": [*_lines(said), *screen.messages],
+            "messages": _unseen([*_lines(said), *screen.messages], change),
             "others_moved": screen.others_moved,
             "tasks": screen.about,
             "days": screen.days,
-            "rounds": screen.rounds,
             "no_slot": screen.no_slot,
             "understood": screen.understood,
+            "task": screen.shown,
+            "next": screen.next,
             "question": None,
         }
-        if change:
+        if change and status == "question":
             asked = change.question
             reply["question"] = {"id": change.id, "text": asked.question, "options": asked.options}
         return reply
@@ -342,77 +347,96 @@ class Desk:
         now, settings = self.now, self.settings()
         first = wire.checked(body, "from", date.fromisoformat, "a date") or now.date()
         count = wire.checked(body, "days", wire.whole(1, MAX_DAYS), f"from 1 to {MAX_DAYS}") or 1
-        store = Store(self.path)
-        try:
-            scratch = Scratch(store.load())
-        finally:
-            store.db.close()
+        change = {k: v for k, v in body["change"].items() if k != "otherwise"}
+        before, after, found = self._try_out(change)
+        view = with_later_repeats(after, first, first + timedelta(days=count - 1), now, settings)
+        plan = wire.plan_view(view, first, count, now, settings.on(view))
+        return {**plan, **found, "moved": _moved(before, after, found["tasks"])}
+
+    def _try_out(self, change: dict) -> tuple[State, State, dict]:
+        """The calendar before and after a change that isn't saved, and what came of it."""
+        now, settings = self.now, self.settings()
+        scratch = Scratch(self._state())
         screen, asker = Collected(), Answers([])
         actions = self._actions(scratch, screen, asker, {})
         before = actions._load()
         question = None
         try:
-            ok = actions.act(body["change"], now)
+            ok = actions.act(change, now)
         except NeedAnswer as asked:
             ok, question = True, {"id": None, "text": asked.question, "options": asked.options}
         after = scratch.load()
-        landed = [
-            wire.block_view(after, block, now)
-            for task_id in screen.about
-            for block in after.blocks_of(task_id, "planned")
-        ]
-        view = with_later_repeats(after, first, first + timedelta(days=count - 1), now, settings)
-        return {
-            **wire.plan_view(view, first, count, now, settings.on(view)),
+        blocks = [b for task_id in screen.about for b in after.blocks_of(task_id, "planned")]
+        found = {
             "status": "question" if question else "done" if ok else "failed",
             "messages": [*_lines(asker.said), *screen.messages],
             "question": question,
             "tasks": screen.about,
-            "landed": landed,
-            "moved": _moved(before, after, screen.about),
+            "landed": [wire.block_view(after, block, now, settings) for block in blocks],
+        }
+        if question:
+            summary = [f"Donna would ask: {question['text']}"]
+        elif not ok:
+            summary = [message["text"] for message in found["messages"]]
+        else:
+            about = [after.tasks[task_id] for task_id in screen.about]
+            summary = _summary(about, blocks, _moves(before, after, screen.about), now.date())
+        return before, after, {**found, "summary": summary}
+
+    def form(self, body: dict) -> dict:
+        """A task as lines to type into: a new one, one with an id, or a form sent back.
+
+        `fields` holds what was typed. It says what's still missing, and what saving would do.
+        """
+        if not isinstance(body, dict):
+            raise BadRequest("send an object")
+        today, state = self.now.date(), self._state()
+        current = {**BLANK}
+        task_id = wire.checked(body, "id", wire.whole(0, 2**53), "a whole number")
+        if task_id is not None:
+            if task_id not in state.tasks:
+                raise BadRequest("no such task")
+            current = wire.task_form(state, state.tasks[task_id])
+        given = body.get("form") or {}
+        if not isinstance(given, dict):
+            raise BadRequest("form should be an object")
+        form, problems = read_fields({**current, **given}, body.get("fields") or {}, today)
+        lacks = missing(form)
+        summary = []
+        if not lacks:
+            wire.read_task(form)  # a form that makes no sense is the client's fault
+            change = {"action": "add", "tasks": [form]}
+            if task_id is not None:
+                every = bool(body.get("every"))
+                change = {"action": "edit", "id": task_id, "set": form, "every": every}
+            if task_id is None or form != current:
+                summary = self._try_out(change)[2]["summary"]
+        return {
+            "form": form,
+            "lines": lines_of(form, today),
+            "problems": problems,
+            "missing": lacks,
+            "summary": summary,
         }
 
-    def tasks(self) -> dict:
-        """Every task that is still to be done or was on lately, soonest first."""
-        now = self.now
-        self.plan()  # brings the calendar up to date
+    def _state(self) -> State:
         store = Store(self.path)
         try:
-            state = store.load()
+            return store.load()
         finally:
             store.db.close()
-        since = now - LATELY
-        found = []
-        for task in state.tasks.values():
-            blocks = state.blocks_of(task.id)
-            open_still = task.status in ("active", "waiting", "parked")
-            lately = task.status in ("done", "skipped") and any(b.end > since for b in blocks)
-            if task.kind == "break" or not (open_still or lately):
-                continue
-            times = [
-                {"start": wire.moment(b.start), "end": wire.moment(b.end), "state": b.state}
-                for b in blocks
-            ]
-            if task.kind == "reminder":
-                start = task.fixed_start
-            else:
-                start = min((b.start for b in blocks if b.end > now), default=None)
-                start = start or max((b.start for b in blocks), default=None)
-            view = {**wire.task_view(state, task), "start": wire.moment(start), "times": times}
-            found.append((start is None, start or now, task.id, view))
-        return {
-            "now": wire.moment(now),
-            "tasks": [f[-1] for f in sorted(found, key=lambda f: f[:3])],
-        }
+
+    def tasks(self, every: bool = False) -> dict:
+        """What is still to be done or was on lately, soonest first."""
+        self.plan()  # brings the calendar up to date
+        now, state = self.now, self._state()
+        found = [wire.task_detail(state, task, now) for task in listed(state, now, every)]
+        return {"now": wire.moment(now), "tasks": found}
 
     def task(self, task_id: int) -> dict | None:
-        store = Store(self.path)
-        try:
-            state = store.load()
-        finally:
-            store.db.close()
+        state = self._state()
         task = state.tasks.get(task_id)
-        return task and wire.task_view(state, task)
+        return task and wire.task_detail(state, task, self.now)
 
     # Hearing
 
@@ -451,23 +475,65 @@ SOUNDS = {
 }
 
 
+def _unseen(messages: list[dict], change: Pending | None) -> list[dict]:
+    """A change starts again after each answer, so its first messages come again too."""
+    if change is None:
+        return messages
+    again, new = change.shown.copy(), []
+    for message in messages:
+        key = (message["text"], message["detail"])
+        if again[key]:
+            again[key] -= 1
+        else:
+            change.shown[key] += 1
+            new.append(message)
+    return new
+
+
 def _lines(texts) -> list[dict]:
     return [{"text": text, "detail": False} for text in texts]
 
 
-def _moved(before: State, after: State, about: list[int]) -> list[dict]:
-    """Other tasks whose times would change."""
-    moved = []
+def _moves(before: State, after: State, about: list[int]) -> list[tuple[Task, list, list]]:
+    """Other tasks whose times would change, with their old and new blocks."""
+    moves = []
     for task_id, task in before.tasks.items():
         if task_id in about or task_id not in after.tasks:
             continue
-        old, new = (
-            [
-                (wire.moment(b.start), wire.moment(b.end))
-                for b in state.blocks_of(task_id, "planned")
-            ]
-            for state in (before, after)
-        )
-        if old != new:
-            moved.append({"id": task_id, "title": task.title, "before": old, "after": new})
-    return moved
+        old, new = before.blocks_of(task_id, "planned"), after.blocks_of(task_id, "planned")
+        if [(b.start, b.end) for b in old] != [(b.start, b.end) for b in new]:
+            moves.append((task, old, new))
+    return moves
+
+
+def _moved(before: State, after: State, about: list[int]) -> list[dict]:
+    return [
+        {
+            "id": task.id,
+            "title": task.title,
+            "before": [(wire.moment(b.start), wire.moment(b.end)) for b in old],
+            "after": [(wire.moment(b.start), wire.moment(b.end)) for b in new],
+        }
+        for task, old, new in _moves(before, after, about)
+    ]
+
+
+def _summary(about: list[Task], blocks: list[Block], moves: list, today: date) -> list[str]:
+    """What a change would do, in a few lines."""
+
+    def where(block: Block) -> str:
+        return f"{day_name(block.start.date(), today)}, {span(block.start, block.end)}"
+
+    lines = [f"Goes to {where(block)}" for block in blocks[:MOST_LINES]]
+    if len(blocks) > MOST_LINES:
+        lines.append(f"and {len(blocks) - MOST_LINES} more")
+    for task, _, new in moves[:MOST_LINES]:
+        lines.append(f"Moves {task.title} to {' and '.join(map(where, new)) or 'no slot'}")
+    if len(moves) > MOST_LINES:
+        lines.append(f"Moves {len(moves) - MOST_LINES} more")
+    for task in about:
+        if task.kind == "reminder" and task.status == "active":
+            lines.insert(0, f"Goes to {place(task.fixed_start, today)}")
+        elif task.status in ("waiting", "parked"):
+            lines.insert(0, f"{task.title} gets no slot for now.")
+    return lines

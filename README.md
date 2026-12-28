@@ -3,6 +3,9 @@
 The part of Donna that does the work. It keeps the calendar, asks the models, and plans the day. It
 has no screen of its own: these show what it sends, and send it what you want.
 
+**The rule:** all logic lives here, and only here. Clients draw and pass things on. If two of them would
+have to work out the same thing, it belongs in this repo.
+
 - [donna-cli](https://github.com/annyman/donna-cli): the `donna` command
 - [donna-web](https://github.com/annyman/donna-web): the web UI, for the PC and phone (only a mockup so far)
 
