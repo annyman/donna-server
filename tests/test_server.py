@@ -1073,10 +1073,10 @@ def test_fetching_the_web_ui(tmp_path):
         (source / "index.html").write_text(text)
         git("add", ".")
         git("commit", "-m", text)
-        fetch(folder, str(source))
+        fetch(folder, (str(tmp_path / "nowhere"), str(source)))
         assert (folder / "index.html").read_text() == text
     with pytest.raises(SiteError):
-        fetch(folder, str(tmp_path / "nowhere"))
+        fetch(folder, (str(tmp_path / "nowhere"),))
     assert (folder / "index.html").read_text() == "two"
     assert [p.name for p in folder.parent.iterdir()] == ["web"]
     assert [p.name for p in folder.iterdir()] == ["index.html"]
