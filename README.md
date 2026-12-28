@@ -82,3 +82,7 @@ uv run pytest -n auto
 DONNA_MESSY_FROM=9000 DONNA_MESSY_DAYS=1000 uv run pytest -n auto tests/test_messy_days.py  # more random days
 uv run ruff check .
 ```
+
+## License
+
+[MIT](LICENSE)
