@@ -526,7 +526,7 @@ def test_speech(client):
     )
     assert reply.json() == {"text": "Gym at six."}
     sent = client.sounds[0].read()
-    assert b"whisper-large-v3-turbo" in sent and b"speech.webm" in sent
+    assert b"mai-transcribe-2.5" in sent and b"speech.webm" in sent
     client.heard = httpx.Response(402, json={"error": {"message": "No credits."}})
     reply = client.http.post("/api/hear", content=b"x", headers={"content-type": "audio/webm"})
     assert reply.status_code == 502 and "No credits." in reply.json()["error"]

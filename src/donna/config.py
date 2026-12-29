@@ -78,7 +78,7 @@ class Credentials:
     llm_reasoning: str  # how long the model may think first; "default" leaves it alone
     ollama_url: str
     clef_model: str
-    speech_model: str = "openai/whisper-large-v3-turbo"
+    speech_model: str = "microsoft/mai-transcribe-2.5"
 
 
 @dataclass
@@ -193,5 +193,5 @@ def load_credentials(repo: Path = REPO) -> Credentials:
         llm_reasoning=setting("DONNA_LLM_REASONING", "none").lower(),
         ollama_url=setting("DONNA_OLLAMA_URL", "http://localhost:11434").rstrip("/"),
         clef_model=setting("DONNA_CLEF_MODEL", "clef-flash"),
-        speech_model=setting("DONNA_SPEECH_MODEL", "openai/whisper-large-v3-turbo"),
+        speech_model=setting("DONNA_SPEECH_MODEL", "microsoft/mai-transcribe-2.5"),
     )
