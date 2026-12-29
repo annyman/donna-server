@@ -1,4 +1,4 @@
-"""Decisions, made on this PC by clef-flash through Ollama.
+"""Decisions, made on this PC by clef-flash through Ollama or llama-server.
 
 clef-flash can't write text. It picks between the options it is given and says how sure it is.
 """
@@ -45,7 +45,7 @@ VIEWS = {
 }
 ALL_TODAY = "all_today"
 NONE = "none"
-# clef-flash reads a whole request at once, and Ollama may give it only 512 tokens for that.
+# clef-flash reads a whole request at once, and may get only 512 tokens for that.
 # So each question goes in its own request, and lists of entries stay short.
 MAX_ENTRIES = 8
 
@@ -91,7 +91,7 @@ def _yes_no(instructions: str, no: str, yes: str) -> dict:
 class Clef:
     def __init__(self, credentials: Credentials, client: httpx.Client | None = None):
         self.credentials = credentials
-        # Ollama is on this PC, so a proxy meant for the internet must not be used.
+        # clef-flash is on this PC, so a proxy meant for the internet must not be used.
         self.client = client or httpx.Client(timeout=120, trust_env=False)
 
     def route(self, sentence: str) -> Route:
@@ -202,15 +202,16 @@ class Clef:
                 url, json={"model": model, "state": state, "questions": questions}
             )
         except httpx.HTTPError as error:
-            log.debug("Ollama request failed: %r", error)
+            log.debug("clef-flash request failed: %r", error)
             raise ClefError(
-                f"I can't reach Ollama at {self.credentials.ollama_url}. Is it running?"
+                f"I can't reach clef-flash at {self.credentials.ollama_url}."
+                " Is Ollama or llama-server running?"
             ) from None
         log.debug("clef-flash reply %s: %s", reply.status_code, reply.text)
         if reply.status_code == 404:
             raise ClefError(
-                f"Ollama doesn't have {model}, or is older than 0.35."
-                f" Update Ollama, then run: ollama pull {model}"
+                f"{model} isn't there, or needs a newer Ollama (0.35) or llama-server."
+                f" With Ollama, update it and run: ollama pull {model}"
             )
         if "too large to process" in reply.text:
             raise TooLong("That's too long for clef-flash to read. Try saying it in fewer words.")
@@ -218,7 +219,7 @@ class Clef:
             reply.raise_for_status()
             return reply.json()["answers"]
         except (httpx.HTTPStatusError, ValueError, KeyError, TypeError):
-            raise ClefError(f"Ollama gave an error: {reply.text[:200]}") from None
+            raise ClefError(f"clef-flash gave an error: {reply.text[:200]}") from None
 
 
 def _read(answers: dict, name: str, key: str):

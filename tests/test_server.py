@@ -749,16 +749,38 @@ def test_unknown_words_and_ports(pc):
 
 
 def test_whether_clef_is_ready(monkeypatch):
-    def tags(url, **_):
+    def llama(file, *writes):
+        architecture = {"output_modalities": list(writes)}
+        return {"id": f"/models/{file}", "owned_by": "llamacpp", "architecture": architecture}
+
+    servers = {
+        "http://ollama": [{"id": "clef-flash:latest", "owned_by": "library"}],
+        "http://empty": None,  # as Ollama says it
+        "http://llama": [llama("clef-flash-Q4_K_M.gguf", "decisions")],
+        "http://chat": [llama("qwen.gguf", "text")],
+    }
+
+    def models(url, **_):
+        request = httpx.Request("GET", url)
         if "off" in url:
             raise httpx.ConnectError("off")
-        body = {"models": [{"name": "clef-flash:latest"}]}
-        return httpx.Response(200, json=body, request=httpx.Request("GET", url))
+        if "loading" in url:
+            return httpx.Response(503, json={"error": {}}, request=request)
+        data = servers[url.removesuffix("/v1/models")]
+        return httpx.Response(200, json={"object": "list", "data": data}, request=request)
 
-    monkeypatch.setattr(server_main.httpx, "get", tags)
-    assert server_main._clef("http://on", "clef-flash") == "ready"
-    assert "ollama pull other" in server_main._clef("http://on", "other")
-    assert "can't reach Ollama" in server_main._clef("http://off", "clef-flash")
+    monkeypatch.setattr(server_main.httpx, "get", models)
+
+    def clef(where, model="clef-flash"):
+        return server_main._clef(f"http://{where}", model)
+
+    assert clef("ollama") == "ready"
+    assert "ollama pull other" in clef("ollama", "other")
+    assert "ollama pull clef-flash" in clef("empty")
+    assert clef("llama") == "ready, in llama-server"
+    assert "llama-server runs qwen.gguf" in clef("chat")
+    assert clef("loading") == "still loading"
+    assert "can't reach it at http://off" in clef("off")
 
 
 def test_the_clock_is_the_users(client):

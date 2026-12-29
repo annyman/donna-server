@@ -23,6 +23,13 @@ uv tool install --editable .
 donna-server install        # starts now, and whenever you log in
 ```
 
+llama-server works in place of Ollama. Donna looks for clef-flash on port 11434, or where
+`DONNA_OLLAMA_URL` in `.env` says. clef-flash reads a request in one go, so give it room for that:
+
+```
+llama-server -m clef-flash-Q4_K_M.gguf --port 11434 -c 4096 -b 2048 -ub 2048
+```
+
 If your shell can't find `donna-server`, run `uv tool update-shell` and open a new terminal. Keep the
 folder where it is, because Donna reads `.env` from it. Then install
 [donna-cli](https://github.com/annyman/donna-cli#install-on-fedora) to talk to it.

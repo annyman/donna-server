@@ -471,7 +471,7 @@ def test_adding_the_same_routine_again_is_refused(rig):
     assert len(rig.store.load().series) == 1
 
 
-def test_ollama_being_off_is_explained_and_the_sentence_kept(rig):
+def test_clef_being_off_is_explained_and_the_sentence_kept(rig):
     rig.clef = None
     out = rig.say("read", [READ])
     assert "Is it running?" in out

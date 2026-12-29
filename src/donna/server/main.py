@@ -234,12 +234,20 @@ def status(port: int) -> None:
 
 def _clef(url: str, model: str) -> str:
     try:
-        reply = httpx.get(f"{url}/api/tags", timeout=5, trust_env=False)
-        names = {found["name"] for found in reply.raise_for_status().json()["models"]}
+        reply = httpx.get(f"{url}/v1/models", timeout=5, trust_env=False)
+        if reply.status_code == 503:  # llama-server, just started
+            return "still loading"
+        found = {one["id"]: one for one in reply.raise_for_status().json()["data"] or ()}
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError):
-        return f"can't reach Ollama at {url}. Is it running?"
-    if model in names or f"{model}:latest" in names:
+        return f"can't reach it at {url}. Is Ollama or llama-server running?"
+    if model in found or f"{model}:latest" in found:
         return "ready"
+    for name, one in found.items():
+        if one.get("owned_by") == "llamacpp":  # runs one model, whatever its name
+            decides = "decisions" in one.get("architecture", {}).get("output_modalities", [])
+            if decides:
+                return "ready, in llama-server"
+            return f"llama-server runs {Path(name).name}, which can't do this, or needs an update"
     return f"not downloaded. Run: ollama pull {model}"
 
 
