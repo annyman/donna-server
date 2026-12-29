@@ -474,7 +474,7 @@ def test_adding_the_same_routine_again_is_refused(rig):
 def test_clef_being_off_is_explained_and_the_sentence_kept(rig):
     rig.clef = None
     out = rig.say("read", [READ])
-    assert "Is it running?" in out
+    assert "Is Ollama or llama-server running?" in out
     assert len(rig.store.inbox()) == 1
 
 
